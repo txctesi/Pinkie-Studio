@@ -254,25 +254,6 @@ async function updateLive(name,config,account,broadcastId,update){
     await twitchInfo(config,account,update)
     return {applied:true,message:'Twitch updated: title, category, tags and language.'}
   }
-  if(name==='TikTok'){
-    // Settings field first (accepts "name", "@name" or a tiktok.com/@name link), then the connected account.
-    const clean=value=>{
-      const text=String(value||'').trim()
-      const match=/tiktok\.com\/@([A-Za-z0-9._]+)/i.exec(text)
-      const handle=(match?match[1]:text).replace(/^@+/,'').replace(/\/.*$/,'').trim()
-      return /^[A-Za-z0-9._]{2,30}$/.test(handle)?handle:null
-    }
-    const typed=clean(config.chatUser)
-    if(typed)return typed
-    if(clean(account.username))return clean(account.username)
-    // Accounts connected before the username was requested: ask TikTok (works once user.info.profile is granted).
-    try{
-      const {data}=await get('https://open.tiktokapis.com/v2/user/info/?fields=open_id,username',account.access_token)
-      const handle=clean(data?.user?.username)
-      if(handle){update?.({...account,username:handle});return handle}
-    }catch{}
-    return null
-  }
   if(name==='YouTube'){
     const {token}=await accessToken('YouTube',config,account,update)
     // The live started from Studio, else the channel's live broadcast started elsewhere (YouTube Studio).
@@ -362,6 +343,25 @@ async function streamCredentials(name,config,account,update){
 }
 // Live chat: what to listen to on each connected account (Twitch login, Kick slug, YouTube live video id).
 async function chatTarget(name,config,account,update){
+  if(name==='TikTok'){
+    // Settings field first (accepts "name", "@name" or a tiktok.com/@name link), then the connected account.
+    const clean=value=>{
+      const text=String(value||'').trim()
+      const match=/tiktok\.com\/@([A-Za-z0-9._]+)/i.exec(text)
+      const handle=(match?match[1]:text).replace(/^@+/,'').replace(/\/.*$/,'').trim()
+      return /^[A-Za-z0-9._]{2,30}$/.test(handle)?handle:null
+    }
+    const typed=clean(config.chatUser)
+    if(typed)return typed
+    if(clean(account.username))return clean(account.username)
+    // Accounts connected before the username was requested: ask TikTok (works once user.info.profile is granted).
+    try{
+      const {data}=await get('https://open.tiktokapis.com/v2/user/info/?fields=open_id,username',account.access_token)
+      const handle=clean(data?.user?.username)
+      if(handle){update?.({...account,username:handle});return handle}
+    }catch{}
+    return null
+  }
   if(name==='Twitch'){
     if(account.login)return String(account.login).toLowerCase()
     const {token,app}=await accessToken('Twitch',config,account,update)
