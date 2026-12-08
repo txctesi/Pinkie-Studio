@@ -1,0 +1,2 @@
+Copiază aici tot conținutul folderului resources\encoder din Pinkie Studio instalat acum
+(cel puțin ffmpeg.exe, plus fișierele de licență care sunt lângă el).
