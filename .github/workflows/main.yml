@@ -1,0 +1,62 @@
+# Construiește installerul Pinkie Studio (NSIS) pe un runner Windows de la GitHub.
+# - la fiecare push pe main / manual (Actions → Build → Run workflow): installerul apare la "Artifacts"
+# - la un tag v* (ex. git tag v0.13.19 && git push --tags): se creează și un GitHub Release cu el
+#
+# Secret necesar (Settings → Secrets and variables → Actions → New repository secret):
+#   OAUTH_APPS_JSON = conținutul complet al fișierului oauth-apps.json (nu se pune în repo)
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm install --no-audit --no-fund
+
+      # FFmpeg (build LGPL, static: h264/hevc NVENC, AAC, MP3, Opus) în build/encoder
+      - name: FFmpeg
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
+          $bin = Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force build\encoder | Out-Null
+          Copy-Item $bin.FullName build\encoder\ffmpeg.exe
+          Copy-Item (Join-Path $bin.Directory.Parent.FullName "LICENSE.txt") build\encoder\FFmpeg-LICENSE.txt -ErrorAction SilentlyContinue
+          & build\encoder\ffmpeg.exe -hide_banner -encoders | Select-String "h264_nvenc|hevc_nvenc|libmp3lame|libopus| aac "
+
+      - name: oauth-apps.json
+        shell: pwsh
+        env:
+          OAUTH_APPS_JSON: ${{ secrets.OAUTH_APPS_JSON }}
+        run: |
+          if (-not $env:OAUTH_APPS_JSON) { throw "Secretul OAUTH_APPS_JSON lipsește (Settings → Secrets and variables → Actions)." }
+          [IO.File]::WriteAllText("$PWD\oauth-apps.json", $env:OAUTH_APPS_JSON)
+          node -e "JSON.parse(require('fs').readFileSync('oauth-apps.json','utf8'))"
+
+      - run: npx electron-builder --win --x64 --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pinkie-Studio-windows
+          path: dist/*.exe
+
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.exe
