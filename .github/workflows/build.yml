@@ -19,9 +19,9 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
@@ -32,7 +32,15 @@ jobs:
         shell: pwsh
         run: |
           $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-7.1.zip" -OutFile $zip
+          $base = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+          # BtbN keeps only the latest release branches: try them in order, then master.
+          $names = @("ffmpeg-n8.1-latest-win64-lgpl-8.1.zip", "ffmpeg-n9.0-latest-win64-lgpl-9.0.zip", "ffmpeg-master-latest-win64-lgpl.zip")
+          $ok = $false
+          foreach ($name in $names) {
+            try { Invoke-WebRequest -Uri "$base/$name" -OutFile $zip; Write-Host "FFmpeg: $name"; $ok = $true; break }
+            catch { Write-Host "Not available: $name" }
+          }
+          if (-not $ok) { throw "No FFmpeg build could be downloaded from BtbN." }
           Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
           $bin = Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           New-Item -ItemType Directory -Force build\encoder | Out-Null
@@ -60,3 +68,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.exe
+          
