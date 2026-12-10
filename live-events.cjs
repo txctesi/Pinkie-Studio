@@ -251,7 +251,7 @@ function createLiveEvents({onEvent=()=>{},clock=()=>Math.floor(Date.now()/1000)}
     likesSnapshot(){
       const leaderboard=[...users.values()].sort((a,b)=>b.likes-a.likes||(a.actor.username||a.actor.displayName).localeCompare(b.actor.username||b.actor.displayName)||a.key.localeCompare(b.key)).slice(0,5)
         .map((entry,index)=>({rank:index+1,key:createHash('sha256').update(entry.key).digest('hex').slice(0,20),...entry.actor,likes:entry.likes}))
-      return {ok:true,status,session_verified:status==='live',likes,leaderboard}
+      return {ok:true,status,session_verified:status==='live',likes,ranked_users:users.size,leaderboard}
     },
     jarSnapshot(){return {ok:true,status,jar:jar.snapshot()}},
     close(){clearInterval(timer)}

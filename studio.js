@@ -4081,6 +4081,7 @@ const windowDefs=[
   ['graph','Statistic Relays Graph','.graph-panel'],
   ['youtube','YouTube Player','.youtube-panel'],
   ['ytvideo','YouTube Video','.ytvideo-panel'],
+  ['alerts','Stream Alerts','#alerts-panel'],
   // Live chat: one window per desktop, so it can be open on A, B and C at the same time.
   ['chat-A','Live chat','#chat-A'],
   ['chat-B','Live chat','#chat-B'],
@@ -4509,7 +4510,7 @@ window.addEventListener('beforeunload',()=>clearInterval(mixerTimer))
 // ======================================================================= TikTok LIVE: TTS, alerts, Gift Jar, Top likes
 // Ported from Pinkie LIVE 0.6. Speech and alert sounds play on the Special FX channel (its output, volume and ducker).
 const TTS_DEFAULTS={enabled:false,voice:'F2',backend:'dml',deviceId:'0',threads:'4',steps:'4',rate:'1.2',volume:'100',maxChars:'150',cooldown:'1',readName:false,filterEnabled:true,filterMode:'remove',excludedPhrases:'',excludedCharacters:'()[]{}<>'}
-const ALERT_SETTINGS_DEFAULTS={enabled:false,color:'#ddb095',duration:'5',volume:'45',follow:'Thank you for following, {name}!',heartme:'Welcome to the family, {name}!',gift:'{name} sent {gift}',sound:''}
+const ALERT_SETTINGS_DEFAULTS={enabled:false,tiktok:true,youtube:true,counter:false,sounds:true,volume:'35',duration:'6'}
 const TTS_VOICES=[['F1','F1 · Calm & clear'],['F2','F2 · Bright & cheerful'],['F3','F3 · Warm'],['F4','F4 · Soft'],['F5','F5 · Mature'],['M1','M1 · Calm & clear'],['M2','M2 · Deep'],['M3','M3 · Warm'],['M4','M4 · Bright'],['M5','M5 · Mature']]
 const ttsOptions=(source=settings)=>{
   const raw={...TTS_DEFAULTS,...(source?.TTS||{})}
@@ -4624,31 +4625,22 @@ api.onTTSState?.(state=>{
 })
 api.onChatMessage?.(message=>ttsAccept(message))
 
-// Alert sound: the chosen file, or the Pinkie LIVE chime (two notes; three for Heart Me).
-async function alertChime(volume,celebrate){
-  const input=await fxInput()
-  const gain=audio.createGain()
-  gain.connect(input)
-  gain.gain.setValueAtTime(Math.max(0,volume/100)*.12,audio.currentTime)
-  ;(celebrate?[523.25,659.25,783.99]:[659.25,880]).forEach((frequency,i)=>{
-    const osc=audio.createOscillator()
-    osc.type='sine';osc.frequency.value=frequency;osc.connect(gain)
-    osc.start(audio.currentTime+i*.1);osc.stop(audio.currentTime+i*.1+.2)
-  })
-  setTimeout(()=>gain.disconnect(),900)
-}
+// Alert sounds, as on pinkie.ro: subscribe.wav for every new alert, unsubscribe.wav when YouTube subscribers drop.
+// They play on the Special FX channel, so they follow its routing (Program = on the live) and its Duck.
 let alertSoundUrl=null
-async function playAlertSound(type){
-  const options=alertOptions(), volume=Math.max(0,Math.min(100,Number(options.volume)||0))
-  if(!options.sound)return alertChime(volume,type==='heartme')
+async function playAlertSound(data){
+  if(!data?.sound)return
   await fxInput()
   if(alertSoundUrl)void api.release(alertSoundUrl).catch(()=>{})
-  alertSoundUrl=await api.track(options.sound)
+  alertSoundUrl=await api.track(data.sound)
   alertElement.src=alertSoundUrl
-  alertElement.volume=volume/100
+  alertElement.volume=Math.max(0,Math.min(100,Number(data.volume)||0))/100
   await alertElement.play()
 }
-api.onLiveAlert?.(data=>void playAlertSound(data?.type).catch(error=>logError('Alert sound: '+error.message)))
+api.onLiveAlert?.(data=>{
+  void playAlertSound(data).catch(error=>logError('Alert sound: '+error.message))
+  streamAlertsSeen(data)
+})
 
 // Scene sources: local overlay pages served by Studio (127.0.0.1:17842).
 const LIVE_OVERLAYS={alerts:['alerts.html','Alerts',660,220],jar:['jar.html','Gift Jar',480,640],likes:['likes.html','Top 5 likes',300,400]}
@@ -4754,22 +4746,22 @@ function renderLiveSettings(){
   // ---- Alerts
   const a=alertOptions()
   const alerts=liveSection('Alerts')
-  settingsNote(alerts,'TikTok follow, Heart Me and gift alerts. Add them to a scene with + Add source → Alerts; the sound plays on the Special FX channel.')
+  settingsNote(alerts,'The Stream Alerts from pinkie.ro/overlay/youtube: TikTok follow, Heart Me and gifts (with the gift picture) and the YouTube subscriber counter (+/−). Add them to a scene with + Add source → Stream Alerts; the sounds play on the Special FX channel. Watch them yourself in Windows → Stream Alerts.')
   settingsField(alerts,'Show alerts',settingsInput('Alerts.enabled',a.enabled===true,'checkbox'))
-  settingsField(alerts,'Accent color',settingsInput('Alerts.color',a.color,'color'))
-  settingsField(alerts,'Duration · seconds',settingsInput('Alerts.duration',a.duration,'number',{min:'2',max:'12',step:'1'}))
-  settingsField(alerts,'Sound volume',settingsInput('Alerts.volume',a.volume,'range',{min:'0',max:'100',step:'1'}))
-  settingsField(alerts,'Follow',settingsInput('Alerts.follow',a.follow),'{name} = the viewer')
-  settingsField(alerts,'Heart Me',settingsInput('Alerts.heartme',a.heartme))
-  settingsField(alerts,'Gift',settingsInput('Alerts.gift',a.gift),'{gift} = “5 × Rose”')
-  const sound=settingsInput('Alerts.sound',a.sound,'text',{readOnly:true,placeholder:'Chime (no file)'})
-  settingsField(alerts,'Sound file',sound)
-  const soundRow=document.createElement('div');soundRow.className='tts-controls';alerts.append(soundRow)
-  button(soundRow,'Choose sound…',async()=>{const path=await api['alert-sound-pick']();if(path)sound.value=path})
-  button(soundRow,'Use the chime',()=>{sound.value=''})
+  settingsField(alerts,'TikTok alerts · follow, Heart Me, gifts',settingsInput('Alerts.tiktok',a.tiktok!==false,'checkbox'))
+  settingsField(alerts,'YouTube subscribers · +/− (needs YouTube in Accounts)',settingsInput('Alerts.youtube',a.youtube!==false,'checkbox'),'Read every 30 seconds. The first reading is the reference: no alert at start. YouTube rounds the number to three significant digits.')
+  settingsField(alerts,'Also show the permanent counter',settingsInput('Alerts.counter',a.counter===true,'checkbox'))
+  settingsField(alerts,'Play the sounds',settingsInput('Alerts.sounds',a.sounds!==false,'checkbox'))
+  const alertVolume=settingsInput('Alerts.volume',a.volume??35,'range',{min:'0',max:'100',step:'1'})
+  const alertVolumeLabel=settingsField(alerts,'Volume · '+(a.volume??35),alertVolume).parentElement
+  alertVolume.addEventListener('input',()=>{alertVolumeLabel.firstChild.textContent='Volume · '+alertVolume.value})
+  const duration=document.createElement('select');duration.name='Alerts.duration'
+  for(const value of [4,6,8,10])duration.add(new Option(value+' seconds',String(value)))
+  duration.value=String([4,6,8,10].includes(Number(a.duration))?Number(a.duration):6)
+  settingsField(alerts,'Alert duration',duration)
   const tests=document.createElement('div');tests.className='tts-controls';alerts.append(tests)
-  settingsNote(alerts,'Tests use the saved settings: press Save settings first.')
-  for(const [type,label] of [['follow','Test follow'],['heartme','Test Heart Me'],['gift','Test gift']])button(tests,label,()=>api['live-test'](type))
+  for(const [type,label] of [['increase','↑ Test subscriber'],['decrease','↓ Test unsubscribe'],['follow','Test follow'],['heartme','Test Heart-Me'],['gift','Test gift ×5']])button(tests,label,()=>api['live-test'](type))
+  settingsNote(alerts,'Tests always show, even with alerts off. Save settings first to test a new volume or duration.')
   // ---- Gift Jar & Top likes
   const b={heartMeNames:'Heart Me',...(settings?.Boards||{})}
   const boards=liveSection('Boards')
@@ -4778,3 +4770,51 @@ function renderLiveSettings(){
   const boardButtons=document.createElement('div');boardButtons.className='tts-controls';boards.append(boardButtons)
   button(boardButtons,'Empty the jar and likes now',async()=>{if(confirm('Empty the Gift Jar and the Top 5 likes?'))await api['live-reset']()})
 }
+
+// Stream Alerts window: what the control panel on pinkie.ro showed, for you only (it is not part of any scene).
+// The preview is the same page as the scene source, so you see each alert exactly as the viewers do.
+const streamAlertLog=[]
+function streamAlertsSeen(data){
+  if(!data?.text)return
+  streamAlertLog.unshift({...data,at:new Date()})
+  streamAlertLog.length=Math.min(streamAlertLog.length,30)
+  const list=$('sa-log')
+  if(!list)return
+  list.replaceChildren(...streamAlertLog.map(item=>{
+    const row=document.createElement('li')
+    const time=document.createElement('time');time.textContent=item.at.toLocaleTimeString('ro-RO')
+    const platform=document.createElement('small');platform.textContent=(item.platform==='youtube'?'YouTube':'TikTok')+(item.test?' · test':'')
+    const text=document.createElement('span');text.textContent=item.text
+    row.className=item.type==='decrease'?'down':''
+    row.append(time,platform,text)
+    return row
+  }))
+}
+function buildStreamAlerts(){
+  const panel=$('alerts-panel')
+  if(!panel||panel.dataset.ready)return
+  panel.dataset.ready='1'
+  const tests=panel.querySelector('.sa-tests')
+  for(const [type,label] of [['increase','↑ Test'],['decrease','↓ Test'],['follow','Follow'],['heartme','Heart-Me'],['gift','Gift ×5']])
+    button(tests,label,()=>void api['live-test'](type))
+  const labels={live:'LIVE · connected',offline:'Not LIVE',reconnecting:'Reconnecting…',waiting:'Waiting'}
+  async function refresh(){
+    try{
+      const state=await api['alerts-status']()
+      const frame=$('sa-preview')
+      if(!frame.src)frame.src=state.url
+      const yt=state.youtube
+      $('sa-yt-handle').textContent=yt.channel?.handle||'YouTube'
+      $('sa-yt-count').textContent=yt.counter===null?'—':Number(yt.counter).toLocaleString('ro-RO')
+      $('sa-yt-status').textContent=yt.error?.message||(yt.checked_at?'Read at '+new Date(yt.checked_at*1000).toLocaleTimeString('ro-RO')+' · next in '+yt.next_check_in+' s':'Waiting for the first reading')
+      const tt=state.tiktok
+      $('sa-tt-handle').textContent=tt.handle.length>1?tt.handle:'@username in Accounts'
+      $('sa-tt-likes').textContent=tt.likes===null?'—':Number(tt.likes).toLocaleString('ro-RO')
+      $('sa-tt-status').textContent=(labels[tt.status]||tt.status)+' · '+Number(tt.ranked_users||0).toLocaleString('ro-RO')+' in the likes ranking'
+      const off=settings?.Alerts?.enabled!==true
+      $('sa-off').hidden=!off
+    }catch(error){$('sa-yt-status').textContent=error.message}
+  }
+  void refresh();setInterval(()=>void refresh(),3000)
+}
+buildStreamAlerts()
