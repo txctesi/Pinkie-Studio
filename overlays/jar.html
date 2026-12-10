@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>Pinkie · LIVE Gift Jar</title><link rel="icon" href="assets/favicon.png">
+<style>
+*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:transparent}body{min-height:100vh;display:grid;place-items:center;overflow:hidden}.stage{position:relative;width:min(480px,100vw,calc(100vh * .75));aspect-ratio:3/4}.stage>svg,.stage>canvas{position:absolute;inset:0;width:100%;height:100%}.front{pointer-events:none}.demo{position:fixed;top:12px;right:14px;font:9px Arial,sans-serif;letter-spacing:2px;color:#ddb599}[hidden]{display:none!important}html.preview{background-color:#252a23;background-image:linear-gradient(45deg,#20251e 25%,transparent 25%),linear-gradient(-45deg,#20251e 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#20251e 75%),linear-gradient(-45deg,transparent 75%,#20251e 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}
+
+.stage.compacting{animation:jar-settle 1.45s ease-out both;transform-origin:50% 91%}.stage.compacting .family-mark{animation:family-reflection 1.5s ease-out both}
+@keyframes jar-settle{0%,100%{transform:translateX(0) rotate(0)}12%{transform:translateX(-2px) rotate(-.65deg)}25%{transform:translateX(2px) rotate(.65deg)}39%{transform:translateX(-1.3px) rotate(-.4deg)}54%{transform:translateX(1px) rotate(.25deg)}70%{transform:translateX(-.5px) rotate(-.1deg)}}
+@keyframes family-reflection{0%,100%{filter:drop-shadow(0 0 0 transparent)}22%{filter:drop-shadow(-2px 0 4px #f2c6a8aa)}50%{filter:drop-shadow(2px 0 5px #e5b29399)}76%{filter:drop-shadow(0 0 2px #ddb59933)}}
+@media(prefers-reduced-motion:reduce){.stage.compacting,.stage.compacting .family-mark{animation:none}}
+</style></head><body><span class="demo" id="demo" hidden>DEMO</span><div class="stage">
+<svg viewBox="0 0 480 640" aria-hidden="true"><defs>
+<linearGradient id="glass" x1="0" x2="1"><stop stop-color="#d9b9a3" stop-opacity=".12"/><stop offset=".18" stop-color="#fff" stop-opacity=".025"/><stop offset=".65" stop-color="#111813" stop-opacity=".06"/><stop offset="1" stop-color="#e6c3ac" stop-opacity=".13"/></linearGradient>
+<radialGradient id="shadow"><stop stop-color="#000" stop-opacity=".28"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+</defs><ellipse cx="240" cy="605" rx="192" ry="25" fill="url(#shadow)"/>
+<path d="M94 143V178C94 207 62 216 62 265V538Q62 590 114 592H366Q418 590 418 538V265C418 216 386 207 386 178V143Z" fill="url(#glass)"/>
+<ellipse cx="240" cy="143" rx="146" ry="20" fill="#131a15" fill-opacity=".12" stroke="#c5a28a" stroke-opacity=".35"/>
+</svg>
+<canvas id="jar" width="960" height="1280" role="img" aria-label="LIVE gift jar"></canvas>
+<svg class="front" viewBox="0 0 480 640" aria-hidden="true"><defs>
+<linearGradient id="rim" x1="0" y1="0" x2="1" y2=".6"><stop stop-color="#f4d8c0"/><stop offset=".2" stop-color="#ad8065"/><stop offset=".49" stop-color="#f5d2b7"/><stop offset=".75" stop-color="#a87961"/><stop offset="1" stop-color="#e6c3aa"/></linearGradient>
+<filter id="family-metal-mask" color-interpolation-filters="sRGB"><feColorMatrix type="luminanceToAlpha"/><feComponentTransfer><feFuncA type="linear" slope="1.6"/></feComponentTransfer></filter>
+<mask id="family-metal" maskUnits="userSpaceOnUse" x="135" y="278" width="210" height="210" style="mask-type:alpha"><image href="assets/pink-family-stamp.png" x="135" y="278" width="210" height="210" preserveAspectRatio="none" filter="url(#family-metal-mask)"/></mask>
+<filter id="family-emboss" x="-5%" y="-5%" width="110%" height="110%" color-interpolation-filters="sRGB">
+<feColorMatrix in="SourceGraphic" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  .2126 .7152 .0722 0 0" result="height"/>
+<feGaussianBlur in="height" stdDeviation=".42" result="soft"/>
+<feOffset in="soft" dx="1.25" dy="1.6" result="lower"/>
+<feComposite in="soft" in2="lower" operator="out" result="upper-edge"/>
+<feComposite in="lower" in2="soft" operator="out" result="lower-edge"/>
+<feFlood flood-color="#f4d8c0" flood-opacity=".62" result="light"/>
+<feComposite in="light" in2="upper-edge" operator="in" result="highlight"/>
+<feFlood flood-color="#5d3626" flood-opacity=".72" result="dark"/>
+<feComposite in="dark" in2="lower-edge" operator="in" result="shadow"/>
+<feComponentTransfer in="soft" result="frost"><feFuncA type="linear" slope=".035"/></feComponentTransfer>
+<feMerge><feMergeNode in="frost"/><feMergeNode in="shadow"/><feMergeNode in="highlight"/></feMerge>
+</filter>
+<linearGradient id="shine"><stop stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+</defs>
+<path d="M94 144V178C94 207 62 216 62 265V538Q62 590 114 592H366Q418 590 418 538V265C418 216 386 207 386 178V144" fill="none" stroke="url(#rim)" stroke-opacity=".75" stroke-width="2.4"/>
+<path d="M104 189C101 218 75 230 75 268V536Q75 575 114 579H366Q405 575 405 536V268C405 230 379 218 376 189" fill="none" stroke="#f7e5d4" stroke-opacity=".13" stroke-width="1.5"/>
+<g class="family-mark"><rect x="135" y="278" width="210" height="210" fill="url(#rim)" fill-opacity=".96" mask="url(#family-metal)"/><image href="assets/pink-family-stamp.png" x="135" y="278" width="210" height="210" preserveAspectRatio="none" filter="url(#family-emboss)"/></g>
+<path d="M88 278Q82 405 88 511" fill="none" stroke="url(#shine)" stroke-width="12" stroke-linecap="round"/>
+<path d="M392 296V443" fill="none" stroke="#fff" stroke-opacity=".055" stroke-width="5" stroke-linecap="round"/>
+<ellipse cx="240" cy="140" rx="147" ry="21" fill="none" stroke="url(#rim)" stroke-width="7"/>
+<path d="M94 146V162Q240 202 386 162V146" fill="none" stroke="url(#rim)" stroke-width="2.3"/>
+<path d="M96 167Q240 204 384 167" fill="none" stroke="#f4d5bc" stroke-opacity=".3" stroke-width="1"/>
+<path d="M104 585Q240 608 376 585" fill="none" stroke="url(#rim)" stroke-width="3.5" stroke-opacity=".6"/>
+
+</svg></div><script src="jar-physics.js?v=full21"></script><script src="jar.js?v=full21"></script></body></html>

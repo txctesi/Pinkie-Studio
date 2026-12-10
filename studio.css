@@ -382,3 +382,12 @@ main .win{padding:0!important;margin:0!important;border-radius:4px}
 #id3-dialog .id3-write{display:flex;align-items:center;gap:8px;margin:6px 0}
 #id3-status{min-height:1.2em;color:#d4aec1}
 #layers{min-height:40px}
+/* TikTok LIVE settings: TTS · Alerts · Gift Jar & Top likes */
+.live-settings h3{font-size:13px;margin:14px 0 6px;color:#e8c9b5}
+#fields textarea{width:100%;box-sizing:border-box;background:#171319;color:inherit;border:1px solid #4e4655;border-radius:5px;padding:6px;font:inherit;font-size:12px;resize:vertical}
+#fields input[type=range]{width:100%}
+#fields input[type=color]{width:60px;height:28px;padding:0;border:1px solid #4e4655;background:transparent}
+.tts-engine,.tts-preview,.tts-counters{border:1px solid #3d3542;background:#1b161e;border-radius:5px;padding:8px 10px;font-size:11px;color:#c9b3a6;margin:6px 0}
+.tts-engine{letter-spacing:1px}
+.tts-rules{list-style:none;padding:0;margin:8px 0;font-size:11px;color:#9fa3b6}.tts-rules li{padding:5px 0;border-bottom:1px solid #30293380}
+.tts-controls{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}

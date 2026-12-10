@@ -2666,6 +2666,7 @@ function renderSettings(){
     }
     $('fields').append(details)
   }
+  renderLiveSettings()
 }
 // Twitch category: type to search Twitch, pick from the list (the id is stored next to the name).
 function twitchCategoryField(input,label,options={}){
@@ -2703,7 +2704,8 @@ function twitchCategoryField(input,label,options={}){
 }
 function readSettings(){
   const next={}
-  for(const input of $('fields').querySelectorAll('input, select')){
+  for(const input of $('fields').querySelectorAll('input, select, textarea')){
+    if(!input.name)continue
     const [group,key]=input.name.split('.')
     const value=input.type==='checkbox'?input.checked:input.value.trim()
     next[group] ??= {}
@@ -2714,7 +2716,7 @@ function readSettings(){
 $('settings').onsubmit=async event=>{
   event.preventDefault()
   const next=readSettings()
-  try{await api.save(next);settings=next;void renderAccounts();void loadCatalog(true);void loadCategories();void startRequests();$('preferences').close();}catch(error){logError(error.message)}
+  try{await api.save(next);settings=next;renderLiveSettings();void renderAccounts();void loadCatalog(true);void loadCategories();void startRequests();$('preferences').close();}catch(error){logError(error.message)}
 }
 function openSource(kind){
   for(const section of $('source-dialog').querySelectorAll('[data-source]'))section.hidden=section.dataset.source!==kind
@@ -2727,6 +2729,7 @@ function openSource(kind){
 for(const option of $('source-kind').options){
   button($('source-menu'),option.text,()=>{
     $('source-menu').hidePopover()
+    if(LIVE_OVERLAYS[option.value])return addLiveOverlay(option.value)
     openSource(option.value)
   })
 }
@@ -2758,7 +2761,7 @@ function showSettings(group){
   if(group==='Accounts')void renderAccountStatus()
   showDialog('preferences')
 }
-for(const [group,label] of [['General','General'],['Audio','Audio'],['Hotkeys','Hotkeys'],['sam','SAM Broadcaster'],['Accounts','Accounts']]){
+for(const [group,label] of [['General','General'],['Audio','Audio'],['Hotkeys','Hotkeys'],['sam','SAM Broadcaster'],['Accounts','Accounts'],['TTS','TTS'],['Alerts','Alerts'],['Boards','Gift Jar & Top likes']]){
   const tab=button($('tabs'),label,()=>showSettings(group))
   tab.dataset.group=group
 }
@@ -2956,7 +2959,7 @@ async function restoreLayer(item,interactive=false){
     return
   }
   if(kind==='overlay'){
-    item.overlay=await api.overlay(url,1080,1920)
+    item.overlay=await api.overlay(url,item.descriptor.width||1080,item.descriptor.height||1920)
     item.element=new Image()
     overlays.set(item.overlay,item.element)
     return
@@ -4502,3 +4505,276 @@ Promise.all([devices(),refreshOutputs(),renderAccounts(),api.settings().then(val
 window.addEventListener('error',event=>logError(event.message))
 window.addEventListener('unhandledrejection',event=>logError(event.reason?.message||event.reason))
 window.addEventListener('beforeunload',()=>clearInterval(mixerTimer))
+
+// ======================================================================= TikTok LIVE: TTS, alerts, Gift Jar, Top likes
+// Ported from Pinkie LIVE 0.6. Speech and alert sounds play on the Special FX channel (its output, volume and ducker).
+const TTS_DEFAULTS={enabled:false,voice:'F2',backend:'dml',deviceId:'0',threads:'4',steps:'4',rate:'1.2',volume:'100',maxChars:'150',cooldown:'1',readName:false,filterEnabled:true,filterMode:'remove',excludedPhrases:'',excludedCharacters:'()[]{}<>'}
+const ALERT_SETTINGS_DEFAULTS={enabled:false,color:'#ddb095',duration:'5',volume:'45',follow:'Thank you for following, {name}!',heartme:'Welcome to the family, {name}!',gift:'{name} sent {gift}',sound:''}
+const TTS_VOICES=[['F1','F1 · Calm & clear'],['F2','F2 · Bright & cheerful'],['F3','F3 · Warm'],['F4','F4 · Soft'],['F5','F5 · Mature'],['M1','M1 · Calm & clear'],['M2','M2 · Deep'],['M3','M3 · Warm'],['M4','M4 · Bright'],['M5','M5 · Mature']]
+const ttsOptions=(source=settings)=>{
+  const raw={...TTS_DEFAULTS,...(source?.TTS||{})}
+  return {...raw,enabled:raw.enabled===true,readName:raw.readName===true,filterEnabled:raw.filterEnabled!==false,
+    excludedPhrases:String(raw.excludedPhrases||'').split('\n').map(line=>line.trim()).filter(Boolean),
+    maxChars:Number(raw.maxChars)||150,cooldown:Number(raw.cooldown)||0,rate:Number(raw.rate)||1.05,volume:Math.max(0,Math.min(100,Number(raw.volume)))}
+}
+const alertOptions=()=>({...ALERT_SETTINGS_DEFAULTS,...(settings?.Alerts||{})})
+// The same text rules as Pinkie LIVE.
+function ttsFilterText(text,options){
+  if(!options.filterEnabled)return String(text)
+  let value=String(text)
+  for(const entry of options.excludedPhrases){
+    const phrase=String(entry).trim()
+    if(!phrase)continue
+    const pattern=new RegExp(phrase.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'giu')
+    if(options.filterMode==='skip'&&pattern.test(value))return null
+    value=value.replace(pattern,' ')
+  }
+  for(const char of String(options.excludedCharacters||''))value=value.split(char).join(' ')
+  return value.replace(/\s+([,.!?;:])/g,'$1').replace(/\s+/g,' ').trim()
+}
+function ttsText(message,options,checkMember=true){
+  if(checkMember&&!message?.member)return null
+  let text=String(message.text??'').trim()
+  if(!text||text.startsWith('!'))return null
+  text=text.replace(/https?:\/\/\S+|www\.\S+/gi,' ').replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}‍️]/gu,' ').replace(/\s+/g,' ').trim()
+  text=ttsFilterText(text,options)
+  if(!text||text.length<2)return null
+  text=[...text].slice(0,Math.min(150,Math.max(20,options.maxChars||150))).join('')
+  return options.readName?`${String(message.author).slice(0,40)} spune: ${text}`:text
+}
+const ttsState={items:[],recent:new Map(),skipped:0,members:0,unknown:0,paused:false,playing:false,engine:{state:'idle'}}
+const ttsElement=new Audio(), alertElement=new Audio()
+let ttsRouted=null
+async function fxInput(){
+  const player=await fxChannel()
+  if(!ttsRouted){
+    const input=player.channel.processing.input
+    audio.createMediaElementSource(ttsElement).connect(input)
+    audio.createMediaElementSource(alertElement).connect(input)
+    ttsRouted=input
+  }
+  return ttsRouted
+}
+function ttsAccept(message){
+  if(message?.platform!=='tiktok'||message.kind!=='chat')return
+  if(message.member)ttsState.members++
+  else if(['unknown','owner_unverified'].includes(message.evidence))ttsState.unknown++
+  renderTTSCounters()
+  const options=ttsOptions()
+  if(!options.enabled||ttsState.paused)return
+  const text=ttsText(message,options)
+  const now=Date.now()/1000, at=(message.ts||Date.now())/1000
+  if(!text||now-at>20)return
+  const who=message.uid||message.author
+  const previous=ttsState.recent.get(who)
+  if(previous&&(now-previous.at<options.cooldown||(text===previous.text&&now-previous.at<30))){ttsState.skipped++;return}
+  ttsState.recent.set(who,{text,at:now})
+  if(ttsState.recent.size>1000)ttsState.recent.delete(ttsState.recent.keys().next().value)
+  if(ttsState.items.length>=20){ttsState.skipped++;return}
+  ttsState.items.push({...message,text,at})
+  void ttsPump()
+}
+async function ttsPlay(text,options){
+  const bytes=await api['tts-speak']({text,voice:options.voice,rate:options.rate,steps:Number(options.steps),backend:options.backend,deviceId:Number(options.deviceId),threads:Number(options.threads)})
+  await fxInput()
+  const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
+  try{
+    ttsElement.src=url
+    ttsElement.volume=options.volume/100
+    await new Promise((resolve,reject)=>{
+      ttsElement.onended=resolve
+      ttsElement.onerror=()=>reject(Error('The voice could not play.'))
+      ttsElement.onabort=resolve
+      ttsElement.play().catch(reject)
+    })
+  }finally{ttsElement.onended=ttsElement.onerror=ttsElement.onabort=null;URL.revokeObjectURL(url)}
+}
+async function ttsPump(){
+  if(ttsState.playing||ttsState.paused)return
+  let item=null
+  while(ttsState.items.length){
+    const next=ttsState.items.shift()
+    if(Date.now()/1000-next.at<=20){item=next;break}
+    ttsState.skipped++
+  }
+  if(!item)return
+  ttsState.playing=true
+  try{await ttsPlay(item.text,ttsOptions())}
+  catch(error){if(!/speech_(cancelled|stopped|empty)/.test(error.message))logError('TTS: '+error.message.replace(/^Error invoking remote method '[^']+': Error: /,''))}
+  finally{ttsState.playing=false}
+  void ttsPump()
+}
+function ttsStop(){ttsElement.pause();ttsElement.removeAttribute('src');ttsElement.load();void api['tts-cancel']().catch(()=>{})}
+function ttsEngineLine(state=ttsState.engine){
+  const backend=String(state.backend||'').toUpperCase()
+  if(state.state==='downloading')return 'SUPERTONIC 3 · DOWNLOADING THE VOICE MODEL · '+(state.progress||0)+'%'
+  if(state.state==='loading')return 'SUPERTONIC 3 · LOADING'
+  if(state.state==='error')return 'SUPERTONIC 3 · ERROR · '+(state.error||'')
+  if(state.state==='ready'||state.state==='speaking')return 'SUPERTONIC 3 · '+(state.state==='speaking'?'SPEAKING':'READY')+' · '+backend+(state.fallback?' · CPU FALLBACK':'')
+  return state.models===null?'SUPERTONIC 3 · THE VOICE MODEL (~400 MB) IS DOWNLOADED ON FIRST USE':'SUPERTONIC 3 · NOT LOADED'
+}
+function renderTTSCounters(){
+  const box=document.getElementById('tts-counters')
+  if(box)box.textContent=`Confirmed Fan Club messages: ${ttsState.members}. Unknown/unverified membership: ${ttsState.unknown} — skipped by TTS.`
+}
+api.onTTSState?.(state=>{
+  ttsState.engine={...ttsState.engine,...state}
+  const line=document.getElementById('tts-engine')
+  if(line)line.textContent=ttsEngineLine()
+})
+api.onChatMessage?.(message=>ttsAccept(message))
+
+// Alert sound: the chosen file, or the Pinkie LIVE chime (two notes; three for Heart Me).
+async function alertChime(volume,celebrate){
+  const input=await fxInput()
+  const gain=audio.createGain()
+  gain.connect(input)
+  gain.gain.setValueAtTime(Math.max(0,volume/100)*.12,audio.currentTime)
+  ;(celebrate?[523.25,659.25,783.99]:[659.25,880]).forEach((frequency,i)=>{
+    const osc=audio.createOscillator()
+    osc.type='sine';osc.frequency.value=frequency;osc.connect(gain)
+    osc.start(audio.currentTime+i*.1);osc.stop(audio.currentTime+i*.1+.2)
+  })
+  setTimeout(()=>gain.disconnect(),900)
+}
+let alertSoundUrl=null
+async function playAlertSound(type){
+  const options=alertOptions(), volume=Math.max(0,Math.min(100,Number(options.volume)||0))
+  if(!options.sound)return alertChime(volume,type==='heartme')
+  await fxInput()
+  if(alertSoundUrl)void api.release(alertSoundUrl).catch(()=>{})
+  alertSoundUrl=await api.track(options.sound)
+  alertElement.src=alertSoundUrl
+  alertElement.volume=volume/100
+  await alertElement.play()
+}
+api.onLiveAlert?.(data=>void playAlertSound(data?.type).catch(error=>logError('Alert sound: '+error.message)))
+
+// Scene sources: local overlay pages served by Studio (127.0.0.1:17842).
+const LIVE_OVERLAYS={alerts:['alerts.html','Alerts',660,220],jar:['jar.html','Gift Jar',480,640],likes:['likes.html','Top 5 likes',300,400]}
+async function addLiveOverlay(kind){
+  const [page,name,width,height]=LIVE_OVERLAYS[kind]
+  const url=await api['overlay-url'](page)
+  const id=await api.overlay(url,width,height)
+  const image=new Image()
+  overlays.set(id,image)
+  layer(name,image,{overlay:id,descriptor:{kind:'overlay',url,width,height}})
+}
+
+// Settings tabs: TTS · Alerts · Gift Jar & Top likes (group "Boards").
+function settingsField(parent,title,element,hint){
+  const label=document.createElement('label')
+  label.append(title,element)
+  if(hint){const small=document.createElement('small');small.className='field-hint';small.textContent=hint;label.append(small)}
+  parent.append(label)
+  return element
+}
+function settingsInput(name,value,type='text',extra={}){
+  const input=document.createElement('input')
+  input.name=name;input.type=type
+  // min/max/step first: a range input clamps its value to the limits it has when the value is set.
+  Object.assign(input,extra)
+  if(type==='checkbox')input.checked=value===true
+  else input.value=value??''
+  return input
+}
+function settingsSelect(name,choices,value){
+  const select=document.createElement('select')
+  select.name=name
+  select.replaceChildren(...choices.map(([option,text])=>new Option(text,option)))
+  select.value=choices.some(([option])=>option===String(value))?String(value):choices[0][0]
+  return select
+}
+function settingsNote(parent,text,className='settings-help'){const p=document.createElement('p');p.className=className;p.textContent=text;parent.append(p);return p}
+function liveSection(group){
+  const details=document.createElement('details'), summary=document.createElement('summary')
+  details.className='settings live-settings';details.dataset.group=group;summary.textContent=group
+  details.append(summary)
+  $('fields').append(details)
+  return details
+}
+function renderLiveSettings(){
+  for(const old of $('fields').querySelectorAll('.live-settings'))old.remove()
+  const t=ttsOptions(), raw={...TTS_DEFAULTS,...(settings?.TTS||{})}
+  // ---- TTS
+  const tts=liveSection('TTS')
+  const enabled=settingsInput('TTS.enabled',t.enabled,'checkbox')
+  settingsField(tts,'Read the TikTok LIVE chat aloud (TTS)',enabled)
+  settingsField(tts,'Voice',settingsSelect('TTS.voice',TTS_VOICES,raw.voice))
+  settingsNote(tts,'10 local neural voices · CPU or DirectML GPU processing · automatic CPU fallback. No cloud API.')
+  const engine=settingsNote(tts,ttsEngineLine(),'tts-engine');engine.id='tts-engine'
+  const rate=settingsInput('TTS.rate',raw.rate,'range',{min:'0.75',max:'1.5',step:'0.05'})
+  const rateLabel=settingsField(tts,'Speed · '+Number(raw.rate).toFixed(2)+'×',rate)
+  rate.oninput=()=>{rateLabel.parentElement.firstChild.textContent='Speed · '+Number(rate.value).toFixed(2)+'×'}
+  const volume=settingsInput('TTS.volume',raw.volume,'range',{min:'0',max:'100',step:'1'})
+  const volumeLabel=settingsField(tts,'Volume · '+raw.volume,volume)
+  volume.oninput=()=>{volumeLabel.parentElement.firstChild.textContent='Volume · '+volume.value}
+  const sample=document.createElement('textarea')
+  sample.rows=2;sample.value='Bună seara, Pink Family! Bine ați venit pe live. Muzica ne aduce împreună.'
+  settingsField(tts,'Test phrase',sample)
+  const listen=button(tts,'Listen to this voice',async()=>{
+    listen.disabled=true
+    try{const options=ttsOptions(readSettings());await ttsPlay(sample.value,options)}
+    catch(error){if(!/speech_(cancelled|stopped)/.test(error.message))throw error}
+    finally{listen.disabled=false}
+  })
+  settingsField(tts,'Neural processing',settingsSelect('TTS.backend',[['dml','GPU · DirectML · experimental'],['cpu','CPU']],raw.backend))
+  settingsField(tts,'GPU adapter index',settingsInput('TTS.deviceId',raw.deviceId,'number',{min:'0',max:'15',step:'1'}))
+  settingsField(tts,'CPU threads · also used for GPU fallback',settingsSelect('TTS.threads',[['1','1 · lowest CPU use'],['2','2 · balanced'],['4','4 · higher CPU budget']],raw.threads))
+  settingsField(tts,'Neural refinement',settingsSelect('TTS.steps',[['2','2 steps · fastest'],['4','4 steps · fast'],['8','8 steps · better'],['16','16 steps · best']],raw.steps))
+  settingsNote(tts,'Fewer steps reduce computation and may change voice quality. GPU fallback is reported by the engine.')
+  const heading=document.createElement('h3');heading.textContent='TTS Text Filtering';tts.append(heading)
+  settingsField(tts,'Enable text filtering',settingsInput('TTS.filterEnabled',t.filterEnabled,'checkbox'))
+  const phrases=document.createElement('textarea')
+  phrases.name='TTS.excludedPhrases';phrases.rows=6;phrases.value=raw.excludedPhrases||''
+  settingsField(tts,'Excluded phrases · one per line',phrases)
+  settingsField(tts,'When a phrase matches',settingsSelect('TTS.filterMode',[['remove','Remove only the phrase'],['skip','Skip the whole message']],raw.filterMode))
+  settingsField(tts,'Characters to remove',settingsInput('TTS.excludedCharacters',raw.excludedCharacters))
+  const preview=document.createElement('textarea')
+  preview.rows=2;preview.placeholder='Type a sample LIVE comment'
+  settingsField(tts,'Filter preview',preview)
+  const previewOut=settingsNote(tts,'Nothing to read','tts-preview')
+  const updatePreview=()=>{const text=ttsText({text:preview.value,author:'Viewer'},ttsOptions(readSettings()),false);previewOut.textContent=text||'Nothing to read'}
+  preview.oninput=updatePreview;phrases.addEventListener('input',updatePreview)
+  settingsField(tts,'Maximum message length',settingsInput('TTS.maxChars',raw.maxChars,'number',{min:'20',max:'150',step:'1'}))
+  settingsField(tts,'Cooldown per member · seconds',settingsInput('TTS.cooldown',raw.cooldown,'number',{min:'0',max:'120',step:'1'}))
+  settingsField(tts,'Read the sender\'s name',settingsInput('TTS.readName',t.readName,'checkbox'))
+  const rules=document.createElement('ul');rules.className='tts-rules'
+  for(const text of ['♡ Confirmed Fan Club only, including inactive hearts.','→ Commands such as !rq and !tombola are skipped.','→ Links and pictographic emoji are removed.','→ Old messages are discarded after 20 seconds.','→ Queue is capped at 20 messages. No replay after reconnecting.']){const li=document.createElement('li');li.textContent=text;rules.append(li)}
+  tts.append(rules)
+  const controls=document.createElement('div');controls.className='tts-controls';tts.append(controls)
+  const pause=button(controls,ttsState.paused?'Resume TTS':'Pause & clear queue',()=>{
+    ttsState.paused=!ttsState.paused
+    if(ttsState.paused){ttsState.items=[];ttsStop()}else void ttsPump()
+    pause.textContent=ttsState.paused?'Resume TTS':'Pause & clear queue'
+  })
+  button(controls,'Skip current',()=>ttsStop())
+  const counters=settingsNote(tts,'','tts-counters');counters.id='tts-counters';renderTTSCounters()
+  void api['tts-status']().then(state=>{ttsState.engine={...ttsState.engine,...state};engine.textContent=ttsEngineLine()}).catch(()=>{})
+  // ---- Alerts
+  const a=alertOptions()
+  const alerts=liveSection('Alerts')
+  settingsNote(alerts,'TikTok follow, Heart Me and gift alerts. Add them to a scene with + Add source → Alerts; the sound plays on the Special FX channel.')
+  settingsField(alerts,'Show alerts',settingsInput('Alerts.enabled',a.enabled===true,'checkbox'))
+  settingsField(alerts,'Accent color',settingsInput('Alerts.color',a.color,'color'))
+  settingsField(alerts,'Duration · seconds',settingsInput('Alerts.duration',a.duration,'number',{min:'2',max:'12',step:'1'}))
+  settingsField(alerts,'Sound volume',settingsInput('Alerts.volume',a.volume,'range',{min:'0',max:'100',step:'1'}))
+  settingsField(alerts,'Follow',settingsInput('Alerts.follow',a.follow),'{name} = the viewer')
+  settingsField(alerts,'Heart Me',settingsInput('Alerts.heartme',a.heartme))
+  settingsField(alerts,'Gift',settingsInput('Alerts.gift',a.gift),'{gift} = “5 × Rose”')
+  const sound=settingsInput('Alerts.sound',a.sound,'text',{readOnly:true,placeholder:'Chime (no file)'})
+  settingsField(alerts,'Sound file',sound)
+  const soundRow=document.createElement('div');soundRow.className='tts-controls';alerts.append(soundRow)
+  button(soundRow,'Choose sound…',async()=>{const path=await api['alert-sound-pick']();if(path)sound.value=path})
+  button(soundRow,'Use the chime',()=>{sound.value=''})
+  const tests=document.createElement('div');tests.className='tts-controls';alerts.append(tests)
+  settingsNote(alerts,'Tests use the saved settings: press Save settings first.')
+  for(const [type,label] of [['follow','Test follow'],['heartme','Test Heart Me'],['gift','Test gift']])button(tests,label,()=>api['live-test'](type))
+  // ---- Gift Jar & Top likes
+  const b={heartMeNames:'Heart Me',...(settings?.Boards||{})}
+  const boards=liveSection('Boards')
+  settingsNote(boards,'The Gift Jar and the Top 5 likes fill from your TikTok LIVE (the TikTok @username in Accounts). Both start empty on every new LIVE. Add them to a scene with + Add source → Gift Jar / Top 5 likes.')
+  settingsField(boards,'Heart Me gift names (comma separated)',settingsInput('Boards.heartMeNames',b.heartMeNames),'These gifts count as Heart Me: jar artwork and the Pink Family alert.')
+  const boardButtons=document.createElement('div');boardButtons.className='tts-controls';boards.append(boardButtons)
+  button(boardButtons,'Empty the jar and likes now',async()=>{if(confirm('Empty the Gift Jar and the Top 5 likes?'))await api['live-reset']()})
+}

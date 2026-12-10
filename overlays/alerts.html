@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pinkie Studio · Alerts</title>
+<style>@font-face{font-family:Pink;src:url('assets/sans.otf')}*{box-sizing:border-box}html,body{margin:0;background:transparent;overflow:hidden;font-family:Pink,Arial,sans-serif;color:#eee7d8}#alert{position:absolute;left:20px;top:20px;padding:22px 28px;background:linear-gradient(110deg,#1a251bf5,#101811ef);border-left:3px solid var(--accent,#ddb095);min-width:340px;max-width:600px;box-shadow:0 16px 40px #0005;opacity:0;transform:translateY(12px);transition:.3s}#alert.show{opacity:1;transform:none}#alert small{font-size:9px;letter-spacing:2px;color:var(--accent,#ddb095);display:block;margin-bottom:12px}#alert strong{font-size:24px;font-weight:400;line-height:1.4}@media(prefers-reduced-motion:reduce){*{transition:none!important}}</style>
+</head><body><div id="alert"><small id="alert-title"></small><strong id="alert-text"></strong></div>
+<script>
+(()=>{
+  // Same alert box and timing as Pinkie LIVE: one at a time, at most 10 waiting, only alerts younger than 12 s.
+  let seq=null,busy=false
+  const queue=[], box=document.getElementById('alert')
+  function next(){
+    if(busy||!queue.length)return
+    busy=true
+    const item=queue.shift()
+    box.style.setProperty('--accent',item.color)
+    document.getElementById('alert-title').textContent=item.title
+    document.getElementById('alert-text').textContent=item.text
+    box.classList.add('show')
+    setTimeout(()=>{box.classList.remove('show');setTimeout(()=>{busy=false;next()},350)},item.duration*1000)
+  }
+  async function poll(){
+    try{
+      const data=await (await fetch('/alerts/state',{cache:'no-store'})).json()
+      if(seq===null){seq=data.alerts.at(-1)?.seq||0;return}
+      for(const item of data.alerts){
+        if(item.seq<=seq)continue
+        seq=item.seq
+        if(Date.now()-item.at<12000&&queue.length<10)queue.push(item)
+      }
+      next()
+    }catch{}finally{setTimeout(poll,300)}
+  }
+  poll()
+})()
+</script></body></html>

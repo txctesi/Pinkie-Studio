@@ -17,6 +17,9 @@ const {createGameWatcher}=require('./game.cjs')
 const {createVolume}=require('./volume.cjs')
 const {login,streamCredentials,twitchCategories,kickCategories,updateLive,builtIn,chatTarget}=require('./oauth.cjs')
 const {createChat}=require('./chat.cjs')
+const {createLiveEvents}=require('./live-events.cjs')
+const {createOverlayServer}=require('./overlay-server.cjs')
+const {createTTS}=require('./tts.cjs')
 protocol.registerSchemesAsPrivileged([{scheme:'studio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}])
 const media=new Map(), overlays=new Map(), encoders=new Map()
 let window, config={}, accounts={}, encryptedPath, requestsReady=false
@@ -46,7 +49,27 @@ const games=createGameWatcher(send)
 const windowsVolume=createVolume(send)
 // Live chat from the connected accounts (YouTube, Twitch, Kick). Targets are checked every minute:
 // a new YouTube live, a renamed channel or a removed account is picked up by itself.
-const chat=createChat({send,fetch:(url,options)=>net.fetch(url,options)})
+// Viewer overlays (Gift Jar, Top 5 likes, alerts) from the TikTok LIVE events, as in Pinkie LIVE.
+const ALERT_TITLES={heartme:'PINK FAMILY',gift:'A LITTLE LOVE',follow:'WELCOME TO THE FAMILY'}
+const ALERT_DEFAULTS={color:'#ddb095',duration:5,follow:'Thank you for following, {name}!',heartme:'Welcome to the family, {name}!',gift:'{name} sent {gift}'}
+let alertList=[], alertSeq=0
+function liveAlert(event){
+  const options={...ALERT_DEFAULTS,...(config.Alerts||{})}
+  if(!event.test&&options.enabled!==true)return
+  if(!ALERT_TITLES[event.type])return
+  const name=event.actor?.displayName||event.actor?.username||'Viewer'
+  const gift=event.gift?(event.gift.count||1)+' × '+(event.gift.name||'Gift'):'Gift'
+  const text=String(options[event.type]||ALERT_DEFAULTS[event.type]).replaceAll('{name}',name).replaceAll('{gift}',gift).slice(0,300)
+  const color=/^#[0-9a-f]{6}$/i.test(options.color)?options.color:ALERT_DEFAULTS.color
+  const duration=Math.max(2,Math.min(12,Number(options.duration)||5))
+  alertList=[...alertList.filter(item=>Date.now()-item.at<60000),{seq:++alertSeq,type:event.type,title:ALERT_TITLES[event.type],text,color,duration,at:Date.now()}].slice(-30)
+  send('live-alert',{type:event.type,text})
+}
+const live=createLiveEvents({onEvent:liveAlert})
+const overlayServer=createOverlayServer({root:join(__dirname,'overlays'),live,alerts:()=>alertList})
+let ttsEngine=null
+const tts=()=>ttsEngine??=createTTS({userData:app.getPath('userData'),send,fetch:url=>net.fetch(url)})
+const chat=createChat({send,fetch:(url,options)=>net.fetch(url,options),live})
 const chatTargets={}
 let chatTimer=null, chatRunning=false
 async function refreshChat(){
@@ -104,8 +127,10 @@ app.whenReady().then(()=>{
   window=new BrowserWindow({width:1460,height:960,minWidth:940,minHeight:680,backgroundColor:'#171319',title:'Pinkie Studio',icon:join(__dirname,existsSync(join(__dirname,'icon.png'))?'icon.png':'pink-family.png'),webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}})
   window.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   applyCaptureProtection()
+  live.configure(config.Boards||{})
+  overlayServer.start().catch(error=>void appendFile(join(app.getPath('userData'),'error_log.txt'),'['+new Date().toISOString()+'] Overlays: port '+overlayServer.port+' unavailable ('+error.code+')\n','utf8').catch(()=>{}))
   // Hidden player/overlay windows must not keep the app alive after the studio window closes.
-  window.on('closed',()=>{games.reset();windowsVolume.stop();chatRunning=false;clearTimeout(chatTimer);chat.stopAll();youtube.closeAll();for(const view of overlays.values())if(!view.isDestroyed())view.destroy()})
+  window.on('closed',()=>{games.reset();windowsVolume.stop();chatRunning=false;clearTimeout(chatTimer);chat.stopAll();ttsEngine?.stop();overlayServer.stop();youtube.closeAll();for(const view of overlays.values())if(!view.isDestroyed())view.destroy()})
   window.webContents.on('will-navigate',event=>event.preventDefault())
   const item=(label,page)=>({label,click:()=>send('menu',page)})
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -163,7 +188,7 @@ handle('log-error',async message=>{
 handle('settings',()=>config)
 // Settings → General: keep Pinkie Studio out of display / game (monitor) captures.
 function applyCaptureProtection(){try{if(window&&!window.isDestroyed())window.setContentProtection(Boolean(config.General?.hideFromCapture))}catch{}}
-handle('save',async next=>{save({...next,encoders:config.encoders||[],relays:config.relays||[]},accounts);applyCaptureProtection();if(chatRunning)void refreshChat();await configureRequests()})
+handle('save',async next=>{save({...next,encoders:config.encoders||[],relays:config.relays||[]},accounts);applyCaptureProtection();live.configure(config.Boards||{});if(chatRunning)void refreshChat();await configureRequests()})
 // Radio encoders and statistic relays (stored with the encrypted settings; passwords never leave main).
 const radio=createRadio({ffmpeg:()=>join(process.resourcesPath,'encoder','ffmpeg.exe'),send,
   log:line=>void appendFile(join(app.getPath('userData'),'error_log.txt'),'['+new Date().toISOString()+'] Radio: '+line+'\n','utf8').catch(()=>{})})
@@ -428,6 +453,21 @@ handle('overlay',async(raw,width,height)=>{
   view.ackFrame=()=>{awaitingFrame=false}
   return id
 })
+handle('overlay-url',page=>{
+  if(!['alerts.html','jar.html','likes.html'].includes(page))throw Error('Unknown overlay.')
+  return overlayServer.url(page)
+})
+handle('live-test',type=>{if(['follow','heartme','gift'].includes(type))live.test(type)})
+handle('live-reset',()=>live.reset())
+handle('alert-sound-pick',async()=>{
+  const result=await dialog.showOpenDialog(window,{title:'Alert sound',properties:['openFile'],filters:[{name:'Audio',extensions:['mp3','wav','ogg','m4a','flac']}]})
+  return result.canceled?'':result.filePaths[0]||''
+})
+// Text to speech: Supertonic 3 in a worker thread; the WAV comes back to be played on the Special FX channel.
+handle('tts-status',()=>tts().status())
+handle('tts-download',async()=>{await tts().download();return tts().status()})
+handle('tts-speak',async options=>new Uint8Array(await tts().speak(options||{})))
+handle('tts-cancel',()=>tts().cancelAll())
 handle('overlay-ack',id=>overlays.get(id)?.ackFrame())
 handle('overlay-stop',id=>overlays.get(id)?.destroy())
 handle('stream-start',async(name,profile)=>{

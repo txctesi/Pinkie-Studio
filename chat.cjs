@@ -270,7 +270,7 @@ let tiktokLibrary=null
 async function loadTikTok(){tiktokLibrary??=await import('tiktok-live-connector');return tiktokLibrary}
 function tiktokUser(user){return user?.nickname||user?.uniqueId||user?.displayId||''}
 class TikTokChat extends Connector{
-  constructor(target,options){super('tiktok',target,options);this.connection=null;this.generation=0;this.gifts=new Map()}
+  constructor(target,options){super('tiktok',target,options);this.connection=null;this.generation=0;this.gifts=new Map();this.live=options?.live||null}
   async run(){
     const generation=++this.generation
     const alive=()=>!this.stopped&&generation===this.generation
@@ -283,10 +283,14 @@ class TikTokChat extends Connector{
     connection.on(library.WebcastEvent.CHAT,event=>{
       if(!mine())return
       const id=event?.common?.msgId?String(event.common.msgId):event?.msgId?String(event.msgId):null
-      this.push(message('tiktok',tiktokUser(event?.user),event?.content??event?.comment,{id}))
+      const item=message('tiktok',tiktokUser(event?.user),event?.content??event?.comment,{id})
+      // Fan Club membership decides what TTS may read (same rules as Pinkie LIVE).
+      if(item){const club=this.live?this.live.fanClub(event?.user):{member:false,evidence:'unknown'};item.member=club.member;item.evidence=club.evidence;item.uid=String(event?.user?.userId??event?.user?.id??'')||null}
+      this.push(item)
     })
     connection.on(library.WebcastEvent.GIFT,event=>{
       if(!mine())return
+      try{this.live?.gift(event)}catch{}
       const giftId=String(event?.giftId??event?.gift?.id??'')
       const meta=this.gifts.get(giftId)||{}
       const type=Number(event?.giftType??event?.gift?.type??meta.type)
@@ -298,15 +302,20 @@ class TikTokChat extends Connector{
       const id=event?.common?.msgId?String(event.common.msgId):null
       this.push(message('tiktok',tiktokUser(event?.user),'sent '+name+(count>1?' ×'+count:''),{id,kind:'super',amount:coins?coins*count+' coins':null}))
     })
-    connection.on(library.WebcastEvent.FOLLOW,event=>{if(mine())this.push(message('tiktok',tiktokUser(event?.user),'followed',{kind:'event'}))})
-    connection.on(library.WebcastEvent.STREAM_END,()=>{if(mine())this.retry(120,'waiting','stream_ended')})
-    connection.on(library.ControlEvent.DISCONNECTED,()=>{if(mine()&&this.state==='connected')this.retry(15,'connecting')})
+    connection.on(library.WebcastEvent.FOLLOW,event=>{if(!mine())return;try{this.live?.follow(event)}catch{}this.push(message('tiktok',tiktokUser(event?.user),'followed',{kind:'event'}))})
+    connection.on(library.WebcastEvent.LIKE,event=>{if(mine())try{this.live?.like(event)}catch{}})
+    connection.on(library.WebcastEvent.STREAM_END,()=>{if(!mine())return;this.live?.ended();this.retry(120,'waiting','stream_ended')})
+    connection.on(library.ControlEvent.DISCONNECTED,()=>{if(!mine())return;this.live?.disconnected();if(this.state==='connected')this.retry(15,'connecting')})
     connection.on(library.ControlEvent.ERROR,()=>{})
     try{
       await connection.connect()
       if(alive()&&mine()){
         this.connected()
+        const info=connection.roomInfo||{}
+        const owner=info.owner?.id_str??info.owner?.idStr??info.owner?.id??info.owner_user_id??info.data?.owner?.id_str??''
+        this.live?.connected(String(connection.roomId||''),String(owner||''))
         connection.fetchAvailableGifts?.().then(raw=>{
+          try{this.live?.catalog(raw)}catch{}
           const list=Array.isArray(raw)?raw:raw?.gifts||raw?.data?.gifts||[]
           for(const gift of list)if(gift?.id!=null)this.gifts.set(String(gift.id),{name:gift.name,type:Number(gift.type),coins:Number(gift.diamondCount??gift.diamond_count)||0})
         }).catch(()=>{})
@@ -330,7 +339,7 @@ class TikTokChat extends Connector{
 
 // ---------------------------------------------------------------- manager
 const CLASSES={youtube:YouTubeChat,twitch:TwitchChat,kick:KickChat,tiktok:TikTokChat}
-function createChat({send,fetch:kickFetch}){
+function createChat({send,fetch:kickFetch,live=null}){
   const active=new Map() // platform -> connector
   const seen=new Set(), recent=[]
   let idle={} // connected accounts with nothing to listen to yet (e.g. YouTube before the live starts)
@@ -356,7 +365,7 @@ function createChat({send,fetch:kickFetch}){
         if(current&&current.target===target)continue
         if(current){current.stop();current.removeAllListeners();active.delete(platform)}
         if(!target)continue
-        const connector=new CLASSES[platform](target,{fetch:kickFetch})
+        const connector=new CLASSES[platform](target,{fetch:kickFetch,live})
         connector.on('message',emitMessage)
         connector.on('state',()=>send('chat-state',states()))
         active.set(platform,connector)

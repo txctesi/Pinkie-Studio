@@ -28,7 +28,7 @@ npm run dist
 Rezultatul: `dist\Pinkie-Studio-0.13.7-Setup.exe`. (`npm run pack` face doar folderul `dist\win-unpacked`, fără installer, pentru verificări rapide.)
 
 Installerul:
-- întreabă unde să instaleze (implicit `%LOCALAPPDATA%\Programs\Pinkie Studio`, fără drepturi de admin);
+- întreabă pentru cine instalează: **pentru toți utilizatorii** (implicit, în Program Files, cere drepturi de administrator) sau **doar pentru mine** (în `%LOCALAPPDATA%\Programs`, fără admin), apoi unde;
 - pune scurtături pe Desktop și în Start Menu, cu logo-ul nou;
 - la dezinstalare **păstrează** setările din `%APPDATA%\Pinkie Studio`;
 - un installer nou se instalează peste cel vechi (același `appId`).
