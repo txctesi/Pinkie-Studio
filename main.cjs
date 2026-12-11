@@ -435,7 +435,7 @@ handle('overlay-stop',id=>overlays.get(id)?.destroy())
 // Live output: the studio window sends one program feed per orientation; every platform encodes it in its own FFmpeg.
 const encoderPath=()=>join(process.resourcesPath,'encoder','ffmpeg.exe')
 const hub=createStreamHub({encoder:encoderPath(),send})
-handle('output-profiles',()=>Object.fromEntries([...providers].map(name=>[name,outputProfile(name,config[name]||{})])))
+handle('output-profiles',format=>Object.fromEntries([...providers].map(name=>[name,outputProfile(name,config[name]||{},format)])))
 handle('feed-start',id=>hub.feedStart(String(id)))
 handle('feed-data',(id,data)=>{
   if(data.byteLength>16*1024*1024)throw Error('Pachet video prea mare.')
@@ -451,7 +451,7 @@ function ingestUrl(name,raw){
   }
   return endpoint.toString().replace(/\/$/,'')
 }
-handle('stream-start',async(name,feed)=>{
+handle('stream-start',async(name,feed,format)=>{
   if(!providers.has(name)||hub.active(name)||starting.has(name))throw Error('This destination is already active.')
   if(!existsSync(encoderPath()))throw Error('The bundled encoder is missing. Extract the full Pinkie Studio package again.')
   const target=config[name]||{}
@@ -463,7 +463,7 @@ handle('stream-start',async(name,feed)=>{
     const endpoint=new URL(url)
     if(!['rtmp:','rtmps:'].includes(endpoint.protocol)||endpoint.username||endpoint.password||!key)throw Error('Enter the RTMP(S) URL and stream key.')
     if(broadcastId)liveBroadcasts.set(name,broadcastId)
-    await hub.start(name,String(feed),outputProfile(name,target),{url:ingestUrl(name,url),key})
+    await hub.start(name,String(feed),outputProfile(name,target,format),{url:ingestUrl(name,url),key})
   }finally{starting.delete(name)}
 })
 handle('stream-stop',name=>{hub.stop(name);liveBroadcasts.delete(name)})

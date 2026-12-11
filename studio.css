@@ -382,3 +382,13 @@ main .win{padding:0!important;margin:0!important;border-radius:4px}
 #id3-dialog .id3-write{display:flex;align-items:center;gap:8px;margin:6px 0}
 #id3-status{min-height:1.2em;color:#d4aec1}
 #layers{min-height:40px}
+
+/* Format switch: a lying rectangle for Landscape, a standing one for Portrait */
+.format-switch{display:inline-flex;border:1px solid #ffffff24;border-radius:6px;overflow:hidden}
+.format-switch button{display:grid;place-items:center;width:34px;height:30px;padding:0;border:0;border-radius:0;background:transparent;color:#a5aa99;cursor:pointer}
+.format-switch button+button{border-left:1px solid #ffffff24}
+.format-switch button:hover{color:#ecc3ab;background:#ffffff0d}
+.format-switch button[aria-pressed="true"]{color:#1a1d18;background:#ddb599}
+.format-switch svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2}
+.format-switch button[aria-pressed="true"] svg{fill:currentColor;fill-opacity:.25}
+.format-switch button:focus-visible{outline:2px solid #ddb599;outline-offset:-2px}

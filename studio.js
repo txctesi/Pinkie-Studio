@@ -1206,11 +1206,25 @@ function dimensions(canvas,vertical){canvas.width=vertical?1080:1920;canvas.heig
 $('aspect').onchange=()=>{
   dimensions($('program'),$('aspect').value==='vertical')
   try{localStorage.setItem('pinkie-preview-format',$('aspect').value)}catch{}
+  // Resolution on Auto follows this switch at the next LIVE; platforms already live keep their format.
+  for(const box of document.querySelectorAll('.output-summary'))void showOutputSummary(box.dataset.group,box)
+  if(outputs.size)logError('Format: '+($('aspect').value==='vertical'?'Portrait':'Landscape')+' applies to platforms you start from now on; those already live keep their format until you stop and start them.')
 }
 try{
   const format=localStorage.getItem('pinkie-preview-format')
-  if(format==='vertical'||format==='horizontal'){$('aspect').value=format;dimensions($('program'),format==='vertical')}
+  if(format==='vertical'||format==='horizontal')$('aspect').value=format
 }catch{}
+dimensions($('program'),$('aspect').value==='vertical')
+// The two rectangles (lying = Landscape, standing = Portrait) drive the hidden #aspect select.
+const formatButtons=[...document.querySelectorAll('.format-switch button')]
+function showFormat(){for(const button of formatButtons)button.setAttribute('aria-pressed',String(button.dataset.format===$('aspect').value))}
+for(const button of formatButtons)button.onclick=()=>{
+  if($('aspect').value===button.dataset.format)return
+  $('aspect').value=button.dataset.format
+  $('aspect').dispatchEvent(new Event('change'))
+  showFormat()
+}
+showFormat()
 let lastFrame=0
 function frame(time){
   if(time-lastFrame>=15){
@@ -2446,14 +2460,14 @@ async function start(name){
   outputs.set(name,output)
   updateLiveButtons()
   try{
-    const profiles=await api['output-profiles']()
+    const profiles=await api['output-profiles']($('aspect').value)
     const profile=profiles[name]
     const orientation=profile.vertical?'vertical':'landscape'
     // The feed runs at the highest frame rate any platform of this orientation is set to.
     const fps=Math.max(...Object.values(profiles).filter(item=>item.vertical===profile.vertical).map(item=>item.fps))
     output.feed=await openFeed(orientation,fps)
     output.feed.members.add(name)
-    await api['stream-start'](name,output.feed.id)
+    await api['stream-start'](name,output.feed.id,$('aspect').value)
     output.starting=false
     updateLiveButtons()
   }catch(error){
@@ -2626,7 +2640,7 @@ function outputDefaults(platform){
 // What "Auto" (and every other choice) gives right now, from the same rules FFmpeg uses in main.
 async function showOutputSummary(group,box){
   try{
-    const profile=(await api['output-profiles']())[group]
+    const profile=(await api['output-profiles']($('aspect').value))[group]
     if(!profile)return
     box.textContent='Sends now: '+(profile.codec==='h265'?'H.265':'H.264')+' · '+profile.width+' × '+profile.height+' · '+profile.fps+' fps · '+profile.videoKbps+' kbps · AAC '+profile.audioKbps+' kbps · '+(profile.sampleRate/1000)+' kHz'+
       (group==='Twitch'||group==='Kick'?'. '+group+' takes only H.264 over RTMP'+(group==='Twitch'?' (H.265 on Twitch needs Enhanced Broadcasting).':'.'):'.')

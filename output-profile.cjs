@@ -16,13 +16,15 @@ function autoVideo(name,codec,[width,height],fps){
   return tall?6000:(high?4500:3500)                       // Twitch, Kick
 }
 const pick=(value,list)=>list.includes(String(value))?String(value):'auto'
-function outputProfile(name,saved={}){
+// format: the Studio's Landscape/Portrait switch; Resolution on Auto follows it on every platform.
+function outputProfile(name,saved={},format){
   const base=AUTO[name]||AUTO.YouTube
   // Settings saved before 0.19 (a "hevc" checkbox and fixed numbers, no Auto) count as all Auto.
   const config=saved.codec===undefined?{}:saved
   let codec=pick(config.codec,['h264','h265'])
   if(codec==='auto'||!HEVC_PLATFORMS.has(name))codec=base.codec
-  const resolution=pick(config.resolution,RESOLUTIONS)==='auto'?base.resolution:String(config.resolution)
+  const auto=format==='vertical'?'1080x1920':format==='horizontal'?'1920x1080':base.resolution
+  const resolution=pick(config.resolution,RESOLUTIONS)==='auto'?auto:String(config.resolution)
   const size=resolution.split('x').map(Number)
   const fps=pick(config.fps,['30','60'])==='auto'?base.fps:Number(config.fps)
   const video=Number(config.videoKbps)
