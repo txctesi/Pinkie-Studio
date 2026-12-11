@@ -4493,7 +4493,7 @@ bind($('mixer-settings'),()=>showSettings('Audio'))
   const time=ts=>{const date=new Date(ts);return String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0')}
   const errors={no_username:'enter your TikTok @username in Settings → Accounts → TikTok (or reconnect the account)',signing_limit:'TikTok signing limit reached, retrying in 5 minutes',connection_error:'could not connect, retrying',connector_missing:'TikTok support is missing from this build',no_live:'connected · waiting for a live broadcast on your channel (checked every minute)',no_channel:'channel not found yet',account_check_failed:'could not check the account (reconnect it in Settings → Accounts)',no_video:'waiting for a YouTube live',stream_ended:'live ended',offline:'offline',channel_not_found:'channel not found',
     chatroom_lookup_failed:'Kick did not answer, retrying',chat_disabled:'chat is disabled on this live',chat_unavailable:'chat not available yet',
-    disconnected:'reconnecting…',poll_failed:'reconnecting…',pusher_error:'reconnecting…',channel_unavailable:'channel unavailable',websocket_missing:'not supported in this build'}
+    disconnected:'reconnecting…',poll_failed:'reconnecting…',pusher_error:'reconnecting…',key_rotated:'Kick changed its chat key, asking Kick for the new one',channel_unavailable:'channel unavailable',websocket_missing:'not supported in this build'}
   function line(item){
     const row=document.createElement('div')
     row.className='chat-line kind-'+item.kind+(item.history?' history':'')

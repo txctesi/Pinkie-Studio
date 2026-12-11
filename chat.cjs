@@ -1,3 +1,4 @@
+const {randomUUID}=require('node:crypto')
 // Live chat: read-only chat from the streamer's own channels (YouTube, Twitch, Kick, TikTok), merged into one flow.
 // Adapted from Pink Live Chat (same author). No API quota for YouTube (the page's own live chat feed),
 // anonymous IRC for Twitch, Kick's public Pusher socket for Kick, TikTok-Live-Connector (AGPL-3.0) for TikTok.
@@ -138,8 +139,24 @@ function kickEvent(frame){
   }
   return null
 }
+// Kick retired its Pusher key 32cbd69e4b950bf97679 in October 2026 (Pusher answers 4001). kick.com's web client
+// now asks web.kick.com which realtime provider and key to use; we accept only Pusher. If the question fails,
+// the key Kick gave in October 2026 is used, and Kick is asked again on the next reconnect.
+const KICK_FALLBACK={appKey:'34bf7a0ff419a2a775b9',cluster:'us2'}
+async function kickRealtime(fetch){
+  const response=await fetch('https://web.kick.com/api/v1/realtime/connection',{method:'POST',
+    headers:{'Content-Type':'application/json',Accept:'application/json'},
+    body:JSON.stringify({client:{id:randomUUID(),type:'web'},capabilities:{accepted_providers:['pusher']}})})
+  if(!response.ok)throw Error('HTTP '+response.status)
+  const body=await response.json()
+  const pusher=(body?.data?.connections||[]).find(item=>item?.provider==='pusher')
+  const appKey=String(pusher?.app_key||''), cluster=String(pusher?.cluster||'')
+  // Both end up in the WebSocket address: accept only the plain shapes Pusher uses.
+  if(!/^[a-f0-9]{16,40}$/i.test(appKey)||!/^[a-z0-9-]{2,20}$/.test(cluster))throw Error('no pusher connection')
+  return {appKey,cluster}
+}
 class KickChat extends Connector{
-  constructor(target,options){super('kick',target,options);this.ws=null;this.chatroom=null;this.channelId=null}
+  constructor(target,options){super('kick',target,options);this.ws=null;this.chatroom=null;this.channelId=null;this.realtime=null}
   async run(){
     this.setState('connecting')
     if(!this.chatroom){
@@ -154,9 +171,11 @@ class KickChat extends Connector{
         if(!this.chatroom)throw Error('no chatroom')
       }catch{if(!this.stopped)this.retry(null,'error','chatroom_lookup_failed');return}
     }
+    if(!this.realtime){try{this.realtime=await kickRealtime(this.options.fetch)}catch{this.realtime=KICK_FALLBACK}}
     if(this.stopped)return
+    const {appKey,cluster}=this.realtime
     let ws
-    try{ws=this.ws=socket('wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0&flash=false')}
+    try{ws=this.ws=socket('wss://ws-'+cluster+'.pusher.com/app/'+appKey+'?protocol=7&client=js&version=8.4.0&flash=false')}
     catch(error){this.retry(600,'error',error.message);return}
     const send=object=>{if(ws.readyState===1)ws.send(JSON.stringify(object))}
     ws.addEventListener('message',event=>{
@@ -168,10 +187,16 @@ class KickChat extends Connector{
           send({event:'pusher:subscribe',data:{auth:'',channel}})
       }else if(frame.event==='pusher_internal:subscription_succeeded'){if(this.state!=='connected')this.connected()}
       else if(frame.event==='pusher:ping')send({event:'pusher:pong',data:{}})
-      else if(frame.event==='pusher:error')this.retry(null,'error','pusher_error')
+      else if(frame.event==='pusher:error'){
+        // 4001/4003: this key is no longer Kick's; ask Kick for the current one on the next try.
+        let code=null
+        try{code=Number((typeof frame.data==='string'?JSON.parse(frame.data):frame.data)?.code)}catch{}
+        if(code===4001||code===4003){this.realtime=null;this.retry(5,'error','key_rotated')}
+        else if(code>=4000&&code<4100)this.retry(null,'error','pusher_error')
+      }
       else this.push(kickMessage(frame)||kickEvent(frame))
     })
-    ws.addEventListener('close',()=>{if(ws===this.ws)this.retry(null,'error','disconnected')})
+    ws.addEventListener('close',()=>{if(ws===this.ws){if(this.state!=='connected')this.realtime=null;this.retry(null,'error','disconnected')}})
   }
   close(){const ws=this.ws;this.ws=null;if(ws)try{ws.close()}catch{}}
 }

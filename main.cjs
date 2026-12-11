@@ -59,6 +59,8 @@ async function refreshChat(){
     // Twitch login and Kick slug rarely change: ask again every 30 minutes; YouTube every minute.
     const cached=chatTargets[key]
     if(cached&&key!=='youtube'&&key!=='tiktok'&&Date.now()-cached.at<30*60000){targets[key]=cached.value;continue}
+    // A YouTube live started from Studio: its broadcast is known, no need to wait for YouTube to list it as active.
+    if(key==='youtube'&&liveBroadcasts.get('YouTube')){targets[key]=liveBroadcasts.get('YouTube');chatTargets[key]={value:targets[key],at:Date.now()};continue}
     try{
       const value=await chatTarget(name,config[name]||{},accounts[name],next=>save(config,{...accounts,[name]:next}))
       chatTargets[key]={value,at:Date.now()}
@@ -463,6 +465,7 @@ handle('stream-start',async(name,feed,format)=>{
     const endpoint=new URL(url)
     if(!['rtmp:','rtmps:'].includes(endpoint.protocol)||endpoint.username||endpoint.password||!key)throw Error('Enter the RTMP(S) URL and stream key.')
     if(broadcastId)liveBroadcasts.set(name,broadcastId)
+    if(name==='YouTube'&&chatRunning)void refreshChat()
     await hub.start(name,String(feed),outputProfile(name,target,format),{url:ingestUrl(name,url),key})
   }finally{starting.delete(name)}
 })
