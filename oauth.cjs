@@ -380,14 +380,4 @@ async function chatTarget(name,config,account,update){
   }
   return null
 }
-// YouTube subscriber count for the alerts (1 quota unit per call). YouTube rounds it to three significant digits.
-async function youtubeSubscribers(config,account,update){
-  const {token}=await accessToken('YouTube',config,account,update)
-  const {items}=await get(yt+'channels?part=snippet,statistics&mine=true',token)
-  const channel=items?.[0]
-  if(!channel)throw Error('YouTube channel not found.')
-  const hidden=channel.statistics?.hiddenSubscriberCount===true
-  const count=Number(channel.statistics?.subscriberCount)
-  return {counter:hidden||!Number.isSafeInteger(count)?null:count,hidden,title:channel.snippet?.title||'',handle:channel.snippet?.customUrl||''}
-}
-module.exports={youtubeSubscribers,login,streamCredentials,twitchCategories,kickCategories,updateLive,builtIn,chatTarget}
+module.exports={login,streamCredentials,twitchCategories,kickCategories,updateLive,builtIn,chatTarget}

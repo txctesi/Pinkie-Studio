@@ -1,7 +1,7 @@
 {
   "name": "pinkie-studio",
   "productName": "Pinkie Studio",
-  "version": "0.18.1",
+  "version": "0.19.0",
   "description": "Live production for Windows: scenes, music decks with Auto DJ, SAM library, radio encoders and live streaming.",
   "author": "DJ Pinkie <contact@pinkie-studio.eu>",
   "homepage": "https://pinkie-studio.eu/",
@@ -18,7 +18,6 @@
   },
   "dependencies": {
     "mysql2": "3.24.6",
-    "onnxruntime-node": "1.23.0",
     "tiktok-live-connector": "2.5.0"
   },
   "devDependencies": {
@@ -45,8 +44,6 @@
       "pink-family.png",
       "icon.png",
       "audio/**/*",
-      "overlays/**/*",
-      "tts/**/*",
       "!build/**",
       "!dist/**"
     ],

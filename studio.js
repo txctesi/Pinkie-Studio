@@ -1230,7 +1230,8 @@ function frame(time){
     draw($('program'),black)
     drawSelection($('program'))
     if(recording)draw(recording.canvas,black)
-    for(const output of outputs.values())draw(output.canvas,black)
+    // Each live feed is drawn at its own frame rate, not at the screen's.
+    for(const feed of feeds.values())if(time-feed.lastDraw>=1000/feed.fps-4){feed.lastDraw=time;draw(feed.canvas,black)}
   }
   requestAnimationFrame(frame)
 }
@@ -2391,58 +2392,87 @@ async function loadHistory(){
   }
 }
 
+// Live output. One program feed per orientation (landscape for YouTube/Twitch/Kick, vertical for TikTok):
+// the scene is drawn and compressed once, and main hands that feed to each platform's own FFmpeg.
+// The feed uses the graphics card's H.264 encoder when Chromium offers it (VP8 on the processor otherwise).
+const feeds=new Map()
+const FEED_TYPES=['video/x-matroska;codecs=avc1,opus','video/webm;codecs=h264,opus','video/webm;codecs=vp8,opus']
+async function openFeed(orientation,fps){
+  const open=feeds.get(orientation)
+  if(open)return open
+  await audioGraph()
+  const canvas=document.createElement('canvas')
+  dimensions(canvas,orientation==='vertical')
+  draw(canvas)
+  const captured=canvas.captureStream(fps)
+  const stream=new MediaStream([...captured.getVideoTracks(),...program.stream.getAudioTracks()])
+  const mimeType=FEED_TYPES.find(type=>MediaRecorder.isTypeSupported(type))||FEED_TYPES.at(-1)
+  const h264=!mimeType.includes('vp8')
+  // A key frame every second, so a platform started later joins within a second.
+  const recorder=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:(fps>45?24:h264?16:14)*1e6,audioBitsPerSecond:256000,videoKeyFrameIntervalDuration:1000})
+  const feed={id:orientation+'-'+Date.now(),orientation,canvas,recorder,captured,fps,h264,members:new Set(),chain:Promise.resolve(),pending:0,closed:false,lastDraw:0}
+  feeds.set(orientation,feed)
+  try{await api['feed-start'](feed.id)}catch(error){feeds.delete(orientation);captured.getTracks().forEach(track=>track.stop());throw error}
+  recorder.ondataavailable=({data})=>{
+    if(!data.size||feed.failed)return
+    // 25 chunks = ~6 s behind: the computer cannot draw and compress the program fast enough.
+    if(++feed.pending>25){closeFeed(feed,'The computer cannot keep up with the '+orientation+' program feed; the live was stopped.');return}
+    feed.chain=feed.chain.then(async()=>{if(!feed.failed)await api['feed-data'](feed.id,await data.arrayBuffer())})
+      .catch(error=>closeFeed(feed,error.message)).finally(()=>feed.pending--)
+  }
+  recorder.onerror=()=>closeFeed(feed,'Program capture failed.')
+  recorder.onstop=()=>{void feed.chain.then(()=>api['feed-stop'](feed.id)).catch(()=>{})}
+  recorder.start(250)
+  return feed
+}
+function closeFeed(feed,reason){
+  if(feed.closed)return
+  feed.closed=true
+  if(reason){feed.failed=true;logError(reason)}
+  if(feeds.get(feed.orientation)===feed)feeds.delete(feed.orientation)
+  if(feed.recorder.state!=='inactive')feed.recorder.stop()
+  else void api['feed-stop'](feed.id).catch(()=>{})
+  feed.captured.getTracks().forEach(track=>track.stop())
+}
+function leaveFeed(name,feed){
+  if(!feed)return
+  feed.members.delete(name)
+  if(!feed.members.size)closeFeed(feed)
+}
 async function start(name){
   if(outputs.has(name))throw Error('This destination is already running.')
   if(keyPlatforms.has(name)&&!(settings[name]?.url&&settings[name]?.key))throw Error(name+': enter the server URL and stream key first (Live info).')
-  await audioGraph()
-  const canvas=document.createElement('canvas')
-  dimensions(canvas,(settings[name]?.resolution||(name==='TikTok'?'1080x1920':'1920x1080'))==='1080x1920')
-  draw(canvas)
-  const fps=name==='TikTok'?60:30
-  const captured=canvas.captureStream(fps)
-  const stream=new MediaStream([...captured.getVideoTracks(),...program.stream.getAudioTracks()])
-  const recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp8,opus',videoBitsPerSecond:name==='TikTok'?24000000:14000000,audioBitsPerSecond:256000})
-  const output={canvas,recorder,captured,pending:0,stopping:false,chain:Promise.resolve()}
+  const output={starting:true,stopping:false,feed:null}
   outputs.set(name,output)
-  output.starting=true
   updateLiveButtons()
   try{
-    await api['stream-start'](name,{fps})
+    const profiles=await api['output-profiles']()
+    const profile=profiles[name]
+    const orientation=profile.vertical?'vertical':'landscape'
+    // The feed runs at the highest frame rate any platform of this orientation is set to.
+    const fps=Math.max(...Object.values(profiles).filter(item=>item.vertical===profile.vertical).map(item=>item.fps))
+    output.feed=await openFeed(orientation,fps)
+    output.feed.members.add(name)
+    await api['stream-start'](name,output.feed.id)
     output.starting=false
     updateLiveButtons()
-    recorder.ondataavailable=({data})=>{
-      if(!data.size||output.failed)return
-      if(++output.pending>12){output.failed=true;logError(name+' · The encoder cannot keep up with the source.');stop(name);return}
-      output.chain=output.chain.then(async()=>{
-        if(!output.failed)await api['stream-data'](name,await data.arrayBuffer())
-      }).catch(error=>{if(!output.failed){output.failed=true;logError(error.message);stop(name)}}).finally(()=>output.pending--)
-    }
-    recorder.onstop=async()=>{
-      await output.chain
-      captured.getTracks().forEach(track=>track.stop())
-      await api['stream-stop'](name)
-    }
-    recorder.onerror=()=>{logError(name+' · Program capture failed.');stop(name)}
-    recorder.start(200)
-    
   }catch(error){
     outputs.delete(name)
+    leaveFeed(name,output.feed)
     updateLiveButtons()
-    captured.getTracks().forEach(track=>track.stop())
-    await api['stream-stop'](name)
     throw error
   }
 }
 function stop(name){
   const output=outputs.get(name)
-  if(!output||output.stopping)return
+  if(!output||output.stopping||output.starting)return
   output.stopping=true
   updateLiveButtons()
-  if(output.recorder.state!=='inactive')output.recorder.stop()
+  void api['stream-stop'](name).catch(error=>logError(error.message))
 }
 api.onStreamExit(({name,message})=>{
   const output=outputs.get(name)
-  if(output){output.failed=true;stop(name);output.captured.getTracks().forEach(track=>track.stop());outputs.delete(name)}
+  if(output){outputs.delete(name);leaveFeed(name,output.feed)}
   updateLiveButtons()
   if(message!=='Encoder oprit.')logError(name+' · '+message)
 })
@@ -2567,10 +2597,10 @@ async function renderAccounts(){
 const groups={
   General:{hideFromCapture:'Hide Pinkie Studio from display and game (monitor) capture',confirmLive:'Ask for confirmation on LIVE and STOP'},
   sam:{host:'Server MySQL',port:'Port',database:'Database',user:'Username',password:'Password',artistMinutes:'Artist separation (minutes)',titleMinutes:'Title separation (minutes)',reqEnabled:'Accept SAM-compatible requests (/req/)',reqPort:'Request port',reqAllow:'Allowed request IPs (comma separated)'},
-  YouTube:{liveTitle:'Live title',liveDescription:'Description',liveCategory:'Category',livePrivacy:'Visibility',liveTags:'Tags (comma separated)',hevc:'NVENC H.265',videoKbps:'Video kbps',audioKbps:'Audio kbps',resolution:'Resolution & orientation',apiKey:'Data API key (music search)',embedReferrer:'Embed referrer (your website)',clientId:'OAuth Client ID',clientSecret:'OAuth Client Secret',streamId:'Existing stream ID',url:'URL RTMP(S)',key:'Stream key'},
-  Twitch:{liveTitle:'Live title',liveCategory:'Category',liveTags:'Tags (comma separated, max 10)',liveLanguage:'Stream language',hevc:'NVENC H.265',videoKbps:'Video kbps',audioKbps:'Audio kbps',resolution:'Resolution & orientation',clientId:'OAuth Client ID',url:'URL RTMP(S)',key:'Stream key'},
-  TikTok:{chatUser:'TikTok @username (for the live chat)',url:'URL RTMP(S)',key:'Stream key',hevc:'NVENC H.265',videoKbps:'Video kbps',audioKbps:'Audio kbps',resolution:'Resolution & orientation',clientId:'Login Kit Client Key',clientSecret:'Login Kit Client Secret',callbackPort:'Callback port'},
-  Kick:{liveTitle:'Live title',liveCategory:'Category',liveTags:'Tags (comma separated, max 10)',hevc:'NVENC H.265',videoKbps:'Video kbps',audioKbps:'Audio kbps',resolution:'Resolution & orientation',clientId:'Client ID',clientSecret:'Client Secret',callbackPort:'Callback port',url:'URL RTMP(S)',key:'Stream key'}
+  YouTube:{liveTitle:'Live title',liveDescription:'Description',liveCategory:'Category',livePrivacy:'Visibility',liveTags:'Tags (comma separated)',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',apiKey:'Data API key (music search)',embedReferrer:'Embed referrer (your website)',clientId:'OAuth Client ID',clientSecret:'OAuth Client Secret',streamId:'Existing stream ID',url:'URL RTMP(S)',key:'Stream key'},
+  Twitch:{liveTitle:'Live title',liveCategory:'Category',liveTags:'Tags (comma separated, max 10)',liveLanguage:'Stream language',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',clientId:'OAuth Client ID',url:'URL RTMP(S)',key:'Stream key'},
+  TikTok:{chatUser:'TikTok @username (for the live chat)',url:'URL RTMP(S)',key:'Stream key',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',clientId:'Login Kit Client Key',clientSecret:'Login Kit Client Secret',callbackPort:'Callback port'},
+  Kick:{liveTitle:'Live title',liveCategory:'Category',liveTags:'Tags (comma separated, max 10)',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',clientId:'Client ID',clientSecret:'Client Secret',callbackPort:'Callback port',url:'URL RTMP(S)',key:'Stream key'}
 }
 // Fields for one's own OAuth app or a manual stream key: hidden under "Advanced".
 const advancedFields={YouTube:['clientId','clientSecret','streamId','url','key'],Twitch:['clientId','url','key'],Kick:['clientId','clientSecret','callbackPort','url','key'],TikTok:['clientId','clientSecret','callbackPort']}
@@ -2579,14 +2609,28 @@ const outputChoices={
   'YouTube.liveCategory':youtubeCategories,
   'YouTube.livePrivacy':[['public','Public'],['unlisted','Unlisted'],['private','Private']],
   'Twitch.liveLanguage':[['ro','Română'],['en','English'],['es','Español'],['it','Italiano'],['fr','Français'],['de','Deutsch'],['pt','Português'],['other','Other']],
-  videoKbps:[['3000','3000'],['6000','6000'],['12000','12000']],
-  audioKbps:[['128','128'],['192','192'],['256','256']],
-  resolution:[['1080x1920','1080 × 1920 · Vertical'],['1920x1080','1920 × 1080 · Landscape']]
+  codec:[['auto','Auto'],['h264','H.264 (NVENC)'],['h265','H.265 / HEVC (NVENC)']],
+  'Twitch.codec':[['auto','Auto · H.264'],['h264','H.264 (NVENC)']],
+  'Kick.codec':[['auto','Auto · H.264'],['h264','H.264 (NVENC)']],
+  resolution:[['auto','Auto'],['1920x1080','1920 × 1080 · Landscape'],['1280x720','1280 × 720 · Landscape'],['1080x1920','1080 × 1920 · Vertical'],['720x1280','720 × 1280 · Vertical']],
+  fps:[['auto','Auto'],['30','30 fps'],['60','60 fps']],
+  videoKbps:[['auto','Auto'],...[2500,3500,4500,6000,8000,10000,12000,15000,20000].map(value=>[String(value),value+' kbps'])],
+  audioKbps:[['auto','Auto'],...[96,128,160,192,256,320].map(value=>[String(value),value+' kbps'])],
+  sampleRate:[['auto','Auto'],['44100','44.1 kHz'],['48000','48 kHz']]
 }
+const OUTPUT_KEYS=['codec','resolution','fps','videoKbps','audioKbps','sampleRate']
 function outputDefaults(platform){
-  return platform==='TikTok'
-    ? {videoKbps:'12000',audioKbps:'256',resolution:'1080x1920'}
-    : {videoKbps:'6000',audioKbps:'192',resolution:'1920x1080',liveCategory:'10',livePrivacy:'public',liveLanguage:'ro'}
+  const auto=Object.fromEntries(OUTPUT_KEYS.map(key=>[key,'auto']))
+  return platform==='TikTok'?auto:{...auto,liveCategory:'10',livePrivacy:'public',liveLanguage:'ro'}
+}
+// What "Auto" (and every other choice) gives right now, from the same rules FFmpeg uses in main.
+async function showOutputSummary(group,box){
+  try{
+    const profile=(await api['output-profiles']())[group]
+    if(!profile)return
+    box.textContent='Sends now: '+(profile.codec==='h265'?'H.265':'H.264')+' · '+profile.width+' × '+profile.height+' · '+profile.fps+' fps · '+profile.videoKbps+' kbps · AAC '+profile.audioKbps+' kbps · '+(profile.sampleRate/1000)+' kHz'+
+      (group==='Twitch'||group==='Kick'?'. '+group+' takes only H.264 over RTMP'+(group==='Twitch'?' (H.265 on Twitch needs Enhanced Broadcasting).':'.'):'.')
+  }catch{}
 }
 function renderSettings(){
   for(const [group,fields] of Object.entries(groups)){
@@ -2607,13 +2651,13 @@ function renderSettings(){
       const choices=outputChoices[group+'.'+key]||outputChoices[key]
       const input=document.createElement(choices?'select':'input'),label=document.createElement('label')
       input.name=group+'.'+key
-      if(!choices)input.type=['hevc','reqEnabled','hideFromCapture','confirmLive'].includes(key)?'checkbox':['password','clientSecret','key','apiKey'].includes(key)?'password':'text'
-      const value=settings[group]?.[key]
+      if(!choices)input.type=['reqEnabled','hideFromCapture','confirmLive'].includes(key)?'checkbox':['password','clientSecret','key','apiKey'].includes(key)?'password':'text'
+      // Output choices saved before 0.19 had no Auto: they show (and work) as Auto until saved again.
+      const value=OUTPUT_KEYS.includes(key)&&settings[group]?.codec===undefined?'auto':settings[group]?.[key]
       if(choices){
         input.replaceChildren(...choices.map(([option,text])=>new Option(text,option)))
         input.value=choices.some(([option])=>option===String(value))?String(value):outputDefaults(group)[key]
-      }else if(key==='hevc')input.checked=value??(group==='TikTok')
-      else if(key==='reqEnabled'||key==='hideFromCapture')input.checked=value===true
+      }else if(key==='reqEnabled'||key==='hideFromCapture')input.checked=value===true
       else if(key==='confirmLive')input.checked=value!==false
       else input.value=value??(group==='sam'&&key==='port'?'3306':group==='sam'&&key==='database'?'samdb':group==='sam'&&key==='artistMinutes'?'45':group==='sam'&&key==='titleMinutes'?'120':group==='sam'&&key==='reqPort'?'1221':group==='TikTok'&&key==='callbackPort'?'17856':group==='Kick'&&key==='callbackPort'?'17857':'')
       label.append(title,input)
@@ -2631,6 +2675,13 @@ function renderSettings(){
         }
         advanced.append(label)
       }else details.append(label)
+    }
+    if(platforms.includes(group)){
+      const summary=document.createElement('p')
+      summary.className='settings-help output-summary'
+      summary.dataset.group=group
+      details.querySelector('[name="'+group+'.sampleRate"]')?.closest('label')?.after(summary)
+      void showOutputSummary(group,summary)
     }
     if(group==='YouTube'||group==='Twitch'){
       const help=document.createElement('p')
@@ -2666,7 +2717,6 @@ function renderSettings(){
     }
     $('fields').append(details)
   }
-  renderLiveSettings()
 }
 // Twitch category: type to search Twitch, pick from the list (the id is stored next to the name).
 function twitchCategoryField(input,label,options={}){
@@ -2704,8 +2754,7 @@ function twitchCategoryField(input,label,options={}){
 }
 function readSettings(){
   const next={}
-  for(const input of $('fields').querySelectorAll('input, select, textarea')){
-    if(!input.name)continue
+  for(const input of $('fields').querySelectorAll('input, select')){
     const [group,key]=input.name.split('.')
     const value=input.type==='checkbox'?input.checked:input.value.trim()
     next[group] ??= {}
@@ -2716,7 +2765,13 @@ function readSettings(){
 $('settings').onsubmit=async event=>{
   event.preventDefault()
   const next=readSettings()
-  try{await api.save(next);settings=next;renderLiveSettings();void renderAccounts();void loadCatalog(true);void loadCategories();void startRequests();$('preferences').close();}catch(error){logError(error.message)}
+  // The window stays open: the button confirms the save for two seconds (Close shuts it).
+  const button=$('settings-save')
+  try{
+    await api.save(next);settings=next;void renderAccounts();void loadCatalog(true);void loadCategories();void startRequests()
+    for(const box of document.querySelectorAll('.output-summary'))void showOutputSummary(box.dataset.group,box)
+    button.textContent='Saved ✓';clearTimeout(button.savedTimer);button.savedTimer=setTimeout(()=>{button.textContent='Save settings'},2000)
+  }catch(error){logError(error.message)}
 }
 function openSource(kind){
   for(const section of $('source-dialog').querySelectorAll('[data-source]'))section.hidden=section.dataset.source!==kind
@@ -2729,7 +2784,6 @@ function openSource(kind){
 for(const option of $('source-kind').options){
   button($('source-menu'),option.text,()=>{
     $('source-menu').hidePopover()
-    if(LIVE_OVERLAYS[option.value])return addLiveOverlay(option.value)
     openSource(option.value)
   })
 }
@@ -2761,7 +2815,7 @@ function showSettings(group){
   if(group==='Accounts')void renderAccountStatus()
   showDialog('preferences')
 }
-for(const [group,label] of [['General','General'],['Audio','Audio'],['Hotkeys','Hotkeys'],['sam','SAM Broadcaster'],['Accounts','Accounts'],['TTS','TTS'],['Alerts','Alerts'],['Boards','Gift Jar & Top likes']]){
+for(const [group,label] of [['General','General'],['Audio','Audio'],['Hotkeys','Hotkeys'],['sam','SAM Broadcaster'],['Accounts','Accounts']]){
   const tab=button($('tabs'),label,()=>showSettings(group))
   tab.dataset.group=group
 }
@@ -2959,7 +3013,7 @@ async function restoreLayer(item,interactive=false){
     return
   }
   if(kind==='overlay'){
-    item.overlay=await api.overlay(url,item.descriptor.width||1080,item.descriptor.height||1920)
+    item.overlay=await api.overlay(url,1080,1920)
     item.element=new Image()
     overlays.set(item.overlay,item.element)
     return
@@ -4081,7 +4135,6 @@ const windowDefs=[
   ['graph','Statistic Relays Graph','.graph-panel'],
   ['youtube','YouTube Player','.youtube-panel'],
   ['ytvideo','YouTube Video','.ytvideo-panel'],
-  ['alerts','Stream Alerts','#alerts-panel'],
   // Live chat: one window per desktop, so it can be open on A, B and C at the same time.
   ['chat-A','Live chat','#chat-A'],
   ['chat-B','Live chat','#chat-B'],
@@ -4506,315 +4559,3 @@ Promise.all([devices(),refreshOutputs(),renderAccounts(),api.settings().then(val
 window.addEventListener('error',event=>logError(event.message))
 window.addEventListener('unhandledrejection',event=>logError(event.reason?.message||event.reason))
 window.addEventListener('beforeunload',()=>clearInterval(mixerTimer))
-
-// ======================================================================= TikTok LIVE: TTS, alerts, Gift Jar, Top likes
-// Ported from Pinkie LIVE 0.6. Speech and alert sounds play on the Special FX channel (its output, volume and ducker).
-const TTS_DEFAULTS={enabled:false,voice:'F2',backend:'dml',deviceId:'0',threads:'4',steps:'4',rate:'1.2',volume:'100',maxChars:'150',cooldown:'1',readName:false,filterEnabled:true,filterMode:'remove',excludedPhrases:'',excludedCharacters:'()[]{}<>'}
-const ALERT_SETTINGS_DEFAULTS={enabled:false,tiktok:true,youtube:true,counter:false,sounds:true,volume:'35',duration:'6'}
-const TTS_VOICES=[['F1','F1 · Calm & clear'],['F2','F2 · Bright & cheerful'],['F3','F3 · Warm'],['F4','F4 · Soft'],['F5','F5 · Mature'],['M1','M1 · Calm & clear'],['M2','M2 · Deep'],['M3','M3 · Warm'],['M4','M4 · Bright'],['M5','M5 · Mature']]
-const ttsOptions=(source=settings)=>{
-  const raw={...TTS_DEFAULTS,...(source?.TTS||{})}
-  return {...raw,enabled:raw.enabled===true,readName:raw.readName===true,filterEnabled:raw.filterEnabled!==false,
-    excludedPhrases:String(raw.excludedPhrases||'').split('\n').map(line=>line.trim()).filter(Boolean),
-    maxChars:Number(raw.maxChars)||150,cooldown:Number(raw.cooldown)||0,rate:Number(raw.rate)||1.05,volume:Math.max(0,Math.min(100,Number(raw.volume)))}
-}
-const alertOptions=()=>({...ALERT_SETTINGS_DEFAULTS,...(settings?.Alerts||{})})
-// The same text rules as Pinkie LIVE.
-function ttsFilterText(text,options){
-  if(!options.filterEnabled)return String(text)
-  let value=String(text)
-  for(const entry of options.excludedPhrases){
-    const phrase=String(entry).trim()
-    if(!phrase)continue
-    const pattern=new RegExp(phrase.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'giu')
-    if(options.filterMode==='skip'&&pattern.test(value))return null
-    value=value.replace(pattern,' ')
-  }
-  for(const char of String(options.excludedCharacters||''))value=value.split(char).join(' ')
-  return value.replace(/\s+([,.!?;:])/g,'$1').replace(/\s+/g,' ').trim()
-}
-function ttsText(message,options,checkMember=true){
-  if(checkMember&&!message?.member)return null
-  let text=String(message.text??'').trim()
-  if(!text||text.startsWith('!'))return null
-  text=text.replace(/https?:\/\/\S+|www\.\S+/gi,' ').replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}‍️]/gu,' ').replace(/\s+/g,' ').trim()
-  text=ttsFilterText(text,options)
-  if(!text||text.length<2)return null
-  text=[...text].slice(0,Math.min(150,Math.max(20,options.maxChars||150))).join('')
-  return options.readName?`${String(message.author).slice(0,40)} spune: ${text}`:text
-}
-const ttsState={items:[],recent:new Map(),skipped:0,members:0,unknown:0,paused:false,playing:false,engine:{state:'idle'}}
-const ttsElement=new Audio(), alertElement=new Audio()
-let ttsRouted=null
-async function fxInput(){
-  const player=await fxChannel()
-  if(!ttsRouted){
-    const input=player.channel.processing.input
-    audio.createMediaElementSource(ttsElement).connect(input)
-    audio.createMediaElementSource(alertElement).connect(input)
-    ttsRouted=input
-  }
-  return ttsRouted
-}
-function ttsAccept(message){
-  if(message?.platform!=='tiktok'||message.kind!=='chat')return
-  if(message.member)ttsState.members++
-  else if(['unknown','owner_unverified'].includes(message.evidence))ttsState.unknown++
-  renderTTSCounters()
-  const options=ttsOptions()
-  if(!options.enabled||ttsState.paused)return
-  const text=ttsText(message,options)
-  const now=Date.now()/1000, at=(message.ts||Date.now())/1000
-  if(!text||now-at>20)return
-  const who=message.uid||message.author
-  const previous=ttsState.recent.get(who)
-  if(previous&&(now-previous.at<options.cooldown||(text===previous.text&&now-previous.at<30))){ttsState.skipped++;return}
-  ttsState.recent.set(who,{text,at:now})
-  if(ttsState.recent.size>1000)ttsState.recent.delete(ttsState.recent.keys().next().value)
-  if(ttsState.items.length>=20){ttsState.skipped++;return}
-  ttsState.items.push({...message,text,at})
-  void ttsPump()
-}
-async function ttsPlay(text,options){
-  const bytes=await api['tts-speak']({text,voice:options.voice,rate:options.rate,steps:Number(options.steps),backend:options.backend,deviceId:Number(options.deviceId),threads:Number(options.threads)})
-  await fxInput()
-  const url=URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))
-  try{
-    ttsElement.src=url
-    ttsElement.volume=options.volume/100
-    await new Promise((resolve,reject)=>{
-      ttsElement.onended=resolve
-      ttsElement.onerror=()=>reject(Error('The voice could not play.'))
-      ttsElement.onabort=resolve
-      ttsElement.play().catch(reject)
-    })
-  }finally{ttsElement.onended=ttsElement.onerror=ttsElement.onabort=null;URL.revokeObjectURL(url)}
-}
-async function ttsPump(){
-  if(ttsState.playing||ttsState.paused)return
-  let item=null
-  while(ttsState.items.length){
-    const next=ttsState.items.shift()
-    if(Date.now()/1000-next.at<=20){item=next;break}
-    ttsState.skipped++
-  }
-  if(!item)return
-  ttsState.playing=true
-  try{await ttsPlay(item.text,ttsOptions())}
-  catch(error){if(!/speech_(cancelled|stopped|empty)/.test(error.message))logError('TTS: '+error.message.replace(/^Error invoking remote method '[^']+': Error: /,''))}
-  finally{ttsState.playing=false}
-  void ttsPump()
-}
-function ttsStop(){ttsElement.pause();ttsElement.removeAttribute('src');ttsElement.load();void api['tts-cancel']().catch(()=>{})}
-function ttsEngineLine(state=ttsState.engine){
-  const backend=String(state.backend||'').toUpperCase()
-  if(state.state==='downloading')return 'SUPERTONIC 3 · DOWNLOADING THE VOICE MODEL · '+(state.progress||0)+'%'
-  if(state.state==='loading')return 'SUPERTONIC 3 · LOADING'
-  if(state.state==='error')return 'SUPERTONIC 3 · ERROR · '+(state.error||'')
-  if(state.state==='ready'||state.state==='speaking')return 'SUPERTONIC 3 · '+(state.state==='speaking'?'SPEAKING':'READY')+' · '+backend+(state.fallback?' · CPU FALLBACK':'')
-  return state.models===null?'SUPERTONIC 3 · THE VOICE MODEL (~400 MB) IS DOWNLOADED ON FIRST USE':'SUPERTONIC 3 · NOT LOADED'
-}
-function renderTTSCounters(){
-  const box=document.getElementById('tts-counters')
-  if(box)box.textContent=`Confirmed Fan Club messages: ${ttsState.members}. Unknown/unverified membership: ${ttsState.unknown} — skipped by TTS.`
-}
-api.onTTSState?.(state=>{
-  ttsState.engine={...ttsState.engine,...state}
-  const line=document.getElementById('tts-engine')
-  if(line)line.textContent=ttsEngineLine()
-})
-api.onChatMessage?.(message=>ttsAccept(message))
-
-// Alert sounds, as on pinkie.ro: subscribe.wav for every new alert, unsubscribe.wav when YouTube subscribers drop.
-// They play on the Special FX channel, so they follow its routing (Program = on the live) and its Duck.
-let alertSoundUrl=null
-async function playAlertSound(data){
-  if(!data?.sound)return
-  await fxInput()
-  if(alertSoundUrl)void api.release(alertSoundUrl).catch(()=>{})
-  alertSoundUrl=await api.track(data.sound)
-  alertElement.src=alertSoundUrl
-  alertElement.volume=Math.max(0,Math.min(100,Number(data.volume)||0))/100
-  await alertElement.play()
-}
-api.onLiveAlert?.(data=>{
-  void playAlertSound(data).catch(error=>logError('Alert sound: '+error.message))
-  streamAlertsSeen(data)
-})
-
-// Scene sources: local overlay pages served by Studio (127.0.0.1:17842).
-const LIVE_OVERLAYS={alerts:['alerts.html','Alerts',660,220],jar:['jar.html','Gift Jar',480,640],likes:['likes.html','Top 5 likes',300,400]}
-async function addLiveOverlay(kind){
-  const [page,name,width,height]=LIVE_OVERLAYS[kind]
-  const url=await api['overlay-url'](page)
-  const id=await api.overlay(url,width,height)
-  const image=new Image()
-  overlays.set(id,image)
-  layer(name,image,{overlay:id,descriptor:{kind:'overlay',url,width,height}})
-}
-
-// Settings tabs: TTS · Alerts · Gift Jar & Top likes (group "Boards").
-function settingsField(parent,title,element,hint){
-  const label=document.createElement('label')
-  label.append(title,element)
-  if(hint){const small=document.createElement('small');small.className='field-hint';small.textContent=hint;label.append(small)}
-  parent.append(label)
-  return element
-}
-function settingsInput(name,value,type='text',extra={}){
-  const input=document.createElement('input')
-  input.name=name;input.type=type
-  // min/max/step first: a range input clamps its value to the limits it has when the value is set.
-  Object.assign(input,extra)
-  if(type==='checkbox')input.checked=value===true
-  else input.value=value??''
-  return input
-}
-function settingsSelect(name,choices,value){
-  const select=document.createElement('select')
-  select.name=name
-  select.replaceChildren(...choices.map(([option,text])=>new Option(text,option)))
-  select.value=choices.some(([option])=>option===String(value))?String(value):choices[0][0]
-  return select
-}
-function settingsNote(parent,text,className='settings-help'){const p=document.createElement('p');p.className=className;p.textContent=text;parent.append(p);return p}
-function liveSection(group){
-  const details=document.createElement('details'), summary=document.createElement('summary')
-  details.className='settings live-settings';details.dataset.group=group;summary.textContent=group
-  details.append(summary)
-  $('fields').append(details)
-  return details
-}
-function renderLiveSettings(){
-  for(const old of $('fields').querySelectorAll('.live-settings'))old.remove()
-  const t=ttsOptions(), raw={...TTS_DEFAULTS,...(settings?.TTS||{})}
-  // ---- TTS
-  const tts=liveSection('TTS')
-  const enabled=settingsInput('TTS.enabled',t.enabled,'checkbox')
-  settingsField(tts,'Read the TikTok LIVE chat aloud (TTS)',enabled)
-  settingsField(tts,'Voice',settingsSelect('TTS.voice',TTS_VOICES,raw.voice))
-  settingsNote(tts,'10 local neural voices · CPU or DirectML GPU processing · automatic CPU fallback. No cloud API.')
-  const engine=settingsNote(tts,ttsEngineLine(),'tts-engine');engine.id='tts-engine'
-  const rate=settingsInput('TTS.rate',raw.rate,'range',{min:'0.75',max:'1.5',step:'0.05'})
-  const rateLabel=settingsField(tts,'Speed · '+Number(raw.rate).toFixed(2)+'×',rate)
-  rate.oninput=()=>{rateLabel.parentElement.firstChild.textContent='Speed · '+Number(rate.value).toFixed(2)+'×'}
-  const volume=settingsInput('TTS.volume',raw.volume,'range',{min:'0',max:'100',step:'1'})
-  const volumeLabel=settingsField(tts,'Volume · '+raw.volume,volume)
-  volume.oninput=()=>{volumeLabel.parentElement.firstChild.textContent='Volume · '+volume.value}
-  const sample=document.createElement('textarea')
-  sample.rows=2;sample.value='Bună seara, Pink Family! Bine ați venit pe live. Muzica ne aduce împreună.'
-  settingsField(tts,'Test phrase',sample)
-  const listen=button(tts,'Listen to this voice',async()=>{
-    listen.disabled=true
-    try{const options=ttsOptions(readSettings());await ttsPlay(sample.value,options)}
-    catch(error){if(!/speech_(cancelled|stopped)/.test(error.message))throw error}
-    finally{listen.disabled=false}
-  })
-  settingsField(tts,'Neural processing',settingsSelect('TTS.backend',[['dml','GPU · DirectML · experimental'],['cpu','CPU']],raw.backend))
-  settingsField(tts,'GPU adapter index',settingsInput('TTS.deviceId',raw.deviceId,'number',{min:'0',max:'15',step:'1'}))
-  settingsField(tts,'CPU threads · also used for GPU fallback',settingsSelect('TTS.threads',[['1','1 · lowest CPU use'],['2','2 · balanced'],['4','4 · higher CPU budget']],raw.threads))
-  settingsField(tts,'Neural refinement',settingsSelect('TTS.steps',[['2','2 steps · fastest'],['4','4 steps · fast'],['8','8 steps · better'],['16','16 steps · best']],raw.steps))
-  settingsNote(tts,'Fewer steps reduce computation and may change voice quality. GPU fallback is reported by the engine.')
-  const heading=document.createElement('h3');heading.textContent='TTS Text Filtering';tts.append(heading)
-  settingsField(tts,'Enable text filtering',settingsInput('TTS.filterEnabled',t.filterEnabled,'checkbox'))
-  const phrases=document.createElement('textarea')
-  phrases.name='TTS.excludedPhrases';phrases.rows=6;phrases.value=raw.excludedPhrases||''
-  settingsField(tts,'Excluded phrases · one per line',phrases)
-  settingsField(tts,'When a phrase matches',settingsSelect('TTS.filterMode',[['remove','Remove only the phrase'],['skip','Skip the whole message']],raw.filterMode))
-  settingsField(tts,'Characters to remove',settingsInput('TTS.excludedCharacters',raw.excludedCharacters))
-  const preview=document.createElement('textarea')
-  preview.rows=2;preview.placeholder='Type a sample LIVE comment'
-  settingsField(tts,'Filter preview',preview)
-  const previewOut=settingsNote(tts,'Nothing to read','tts-preview')
-  const updatePreview=()=>{const text=ttsText({text:preview.value,author:'Viewer'},ttsOptions(readSettings()),false);previewOut.textContent=text||'Nothing to read'}
-  preview.oninput=updatePreview;phrases.addEventListener('input',updatePreview)
-  settingsField(tts,'Maximum message length',settingsInput('TTS.maxChars',raw.maxChars,'number',{min:'20',max:'150',step:'1'}))
-  settingsField(tts,'Cooldown per member · seconds',settingsInput('TTS.cooldown',raw.cooldown,'number',{min:'0',max:'120',step:'1'}))
-  settingsField(tts,'Read the sender\'s name',settingsInput('TTS.readName',t.readName,'checkbox'))
-  const rules=document.createElement('ul');rules.className='tts-rules'
-  for(const text of ['♡ Confirmed Fan Club only, including inactive hearts.','→ Commands such as !rq and !tombola are skipped.','→ Links and pictographic emoji are removed.','→ Old messages are discarded after 20 seconds.','→ Queue is capped at 20 messages. No replay after reconnecting.']){const li=document.createElement('li');li.textContent=text;rules.append(li)}
-  tts.append(rules)
-  const controls=document.createElement('div');controls.className='tts-controls';tts.append(controls)
-  const pause=button(controls,ttsState.paused?'Resume TTS':'Pause & clear queue',()=>{
-    ttsState.paused=!ttsState.paused
-    if(ttsState.paused){ttsState.items=[];ttsStop()}else void ttsPump()
-    pause.textContent=ttsState.paused?'Resume TTS':'Pause & clear queue'
-  })
-  button(controls,'Skip current',()=>ttsStop())
-  const counters=settingsNote(tts,'','tts-counters');counters.id='tts-counters';renderTTSCounters()
-  void api['tts-status']().then(state=>{ttsState.engine={...ttsState.engine,...state};engine.textContent=ttsEngineLine()}).catch(()=>{})
-  // ---- Alerts
-  const a=alertOptions()
-  const alerts=liveSection('Alerts')
-  settingsNote(alerts,'The Stream Alerts from pinkie.ro/overlay/youtube: TikTok follow, Heart Me and gifts (with the gift picture) and the YouTube subscriber counter (+/−). Add them to a scene with + Add source → Stream Alerts; the sounds play on the Special FX channel. Watch them yourself in Windows → Stream Alerts.')
-  settingsField(alerts,'Show alerts',settingsInput('Alerts.enabled',a.enabled===true,'checkbox'))
-  settingsField(alerts,'TikTok alerts · follow, Heart Me, gifts',settingsInput('Alerts.tiktok',a.tiktok!==false,'checkbox'))
-  settingsField(alerts,'YouTube subscribers · +/− (needs YouTube in Accounts)',settingsInput('Alerts.youtube',a.youtube!==false,'checkbox'),'Read every 30 seconds. The first reading is the reference: no alert at start. YouTube rounds the number to three significant digits.')
-  settingsField(alerts,'Also show the permanent counter',settingsInput('Alerts.counter',a.counter===true,'checkbox'))
-  settingsField(alerts,'Play the sounds',settingsInput('Alerts.sounds',a.sounds!==false,'checkbox'))
-  const alertVolume=settingsInput('Alerts.volume',a.volume??35,'range',{min:'0',max:'100',step:'1'})
-  const alertVolumeLabel=settingsField(alerts,'Volume · '+(a.volume??35),alertVolume).parentElement
-  alertVolume.addEventListener('input',()=>{alertVolumeLabel.firstChild.textContent='Volume · '+alertVolume.value})
-  const duration=document.createElement('select');duration.name='Alerts.duration'
-  for(const value of [4,6,8,10])duration.add(new Option(value+' seconds',String(value)))
-  duration.value=String([4,6,8,10].includes(Number(a.duration))?Number(a.duration):6)
-  settingsField(alerts,'Alert duration',duration)
-  const tests=document.createElement('div');tests.className='tts-controls';alerts.append(tests)
-  for(const [type,label] of [['increase','↑ Test subscriber'],['decrease','↓ Test unsubscribe'],['follow','Test follow'],['heartme','Test Heart-Me'],['gift','Test gift ×5']])button(tests,label,()=>api['live-test'](type))
-  settingsNote(alerts,'Tests always show, even with alerts off. Save settings first to test a new volume or duration.')
-  // ---- Gift Jar & Top likes
-  const b={heartMeNames:'Heart Me',...(settings?.Boards||{})}
-  const boards=liveSection('Boards')
-  settingsNote(boards,'The Gift Jar and the Top 5 likes fill from your TikTok LIVE (the TikTok @username in Accounts). Both start empty on every new LIVE. Add them to a scene with + Add source → Gift Jar / Top 5 likes.')
-  settingsField(boards,'Heart Me gift names (comma separated)',settingsInput('Boards.heartMeNames',b.heartMeNames),'These gifts count as Heart Me: jar artwork and the Pink Family alert.')
-  const boardButtons=document.createElement('div');boardButtons.className='tts-controls';boards.append(boardButtons)
-  button(boardButtons,'Empty the jar and likes now',async()=>{if(confirm('Empty the Gift Jar and the Top 5 likes?'))await api['live-reset']()})
-}
-
-// Stream Alerts window: what the control panel on pinkie.ro showed, for you only (it is not part of any scene).
-// The preview is the same page as the scene source, so you see each alert exactly as the viewers do.
-const streamAlertLog=[]
-function streamAlertsSeen(data){
-  if(!data?.text)return
-  streamAlertLog.unshift({...data,at:new Date()})
-  streamAlertLog.length=Math.min(streamAlertLog.length,30)
-  const list=$('sa-log')
-  if(!list)return
-  list.replaceChildren(...streamAlertLog.map(item=>{
-    const row=document.createElement('li')
-    const time=document.createElement('time');time.textContent=item.at.toLocaleTimeString('ro-RO')
-    const platform=document.createElement('small');platform.textContent=(item.platform==='youtube'?'YouTube':'TikTok')+(item.test?' · test':'')
-    const text=document.createElement('span');text.textContent=item.text
-    row.className=item.type==='decrease'?'down':''
-    row.append(time,platform,text)
-    return row
-  }))
-}
-function buildStreamAlerts(){
-  const panel=$('alerts-panel')
-  if(!panel||panel.dataset.ready)return
-  panel.dataset.ready='1'
-  const tests=panel.querySelector('.sa-tests')
-  for(const [type,label] of [['increase','↑ Test'],['decrease','↓ Test'],['follow','Follow'],['heartme','Heart-Me'],['gift','Gift ×5']])
-    button(tests,label,()=>void api['live-test'](type))
-  const labels={live:'LIVE · connected',offline:'Not LIVE',reconnecting:'Reconnecting…',waiting:'Waiting'}
-  async function refresh(){
-    try{
-      const state=await api['alerts-status']()
-      const frame=$('sa-preview')
-      if(!frame.src)frame.src=state.url
-      const yt=state.youtube
-      $('sa-yt-handle').textContent=yt.channel?.handle||'YouTube'
-      $('sa-yt-count').textContent=yt.counter===null?'—':Number(yt.counter).toLocaleString('ro-RO')
-      $('sa-yt-status').textContent=yt.error?.message||(yt.checked_at?'Read at '+new Date(yt.checked_at*1000).toLocaleTimeString('ro-RO')+' · next in '+yt.next_check_in+' s':'Waiting for the first reading')
-      const tt=state.tiktok
-      $('sa-tt-handle').textContent=tt.handle.length>1?tt.handle:'@username in Accounts'
-      $('sa-tt-likes').textContent=tt.likes===null?'—':Number(tt.likes).toLocaleString('ro-RO')
-      $('sa-tt-status').textContent=(labels[tt.status]||tt.status)+' · '+Number(tt.ranked_users||0).toLocaleString('ro-RO')+' in the likes ranking'
-      const off=settings?.Alerts?.enabled!==true
-      $('sa-off').hidden=!off
-    }catch(error){$('sa-yt-status').textContent=error.message}
-  }
-  void refresh();setInterval(()=>void refresh(),3000)
-}
-buildStreamAlerts()

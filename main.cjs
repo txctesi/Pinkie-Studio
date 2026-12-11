@@ -3,6 +3,8 @@ const {readFileSync,writeFileSync,renameSync,existsSync}=require('node:fs')
 const {join,basename,extname}=require('node:path')
 const {pathToFileURL}=require('node:url')
 const {randomUUID}=require('node:crypto')
+const {createStreamHub}=require('./stream-hub.cjs')
+const {outputProfile}=require('./output-profile.cjs')
 const {execFile,spawn}=require('node:child_process')
 const {promisify}=require('node:util')
 const {mkdtemp,rm,open,appendFile}=require('node:fs/promises')
@@ -15,13 +17,10 @@ const {createRadio,cleanEncoder,cleanRelay}=require('./radio.cjs')
 const {createYouTube}=require('./youtube.cjs')
 const {createGameWatcher}=require('./game.cjs')
 const {createVolume}=require('./volume.cjs')
-const {youtubeSubscribers,login,streamCredentials,twitchCategories,kickCategories,updateLive,builtIn,chatTarget}=require('./oauth.cjs')
+const {login,streamCredentials,twitchCategories,kickCategories,updateLive,builtIn,chatTarget}=require('./oauth.cjs')
 const {createChat}=require('./chat.cjs')
-const {createLiveEvents}=require('./live-events.cjs')
-const {createOverlayServer}=require('./overlay-server.cjs')
-const {createTTS}=require('./tts.cjs')
 protocol.registerSchemesAsPrivileged([{scheme:'studio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}])
-const media=new Map(), overlays=new Map(), encoders=new Map()
+const media=new Map(), overlays=new Map(), starting=new Set()
 let window, config={}, accounts={}, encryptedPath, requestsReady=false
 const providers=new Set(['YouTube','Twitch','TikTok','Kick'])
 const signingIn=new Set()
@@ -49,70 +48,7 @@ const games=createGameWatcher(send)
 const windowsVolume=createVolume(send)
 // Live chat from the connected accounts (YouTube, Twitch, Kick). Targets are checked every minute:
 // a new YouTube live, a renamed channel or a removed account is picked up by itself.
-// Viewer overlays (Gift Jar, Top 5 likes, alerts) from the TikTok LIVE events, as in Pinkie LIVE.
-// Stream Alerts, as on pinkie.ro/overlay/youtube: TikTok follow / Heart Me / gift and the YouTube subscriber counter (+/−).
-// The alerts page keeps its own look and queue; here are only the two event feeds it reads and the sounds for Special FX.
-const ALERT_DEFAULTS={enabled:false,tiktok:true,youtube:true,counter:false,sounds:true,volume:35,duration:6}
-const alertSettings=()=>({...ALERT_DEFAULTS,...(config.Alerts||{})})
-const alertEpoch=randomUUID()
-const feeds={tiktok:{seq:0,events:[]},youtube:{seq:0,events:[]}}
-const now=()=>Math.floor(Date.now()/1000)
-function feedPush(name,event){
-  const feed=feeds[name]
-  feed.events=[...feed.events.filter(item=>now()-item.at<90),{...event,seq:++feed.seq,at:now()}].slice(-30)
-  const down=event.delta<0
-  const options=alertSettings()
-  send('live-alert',{platform:event.platform,type:event.type||(down?'decrease':'increase'),text:alertText(event),test:event.test===true,
-    sound:options.sounds===false?null:join(__dirname,'overlays','assets',down?'unsubscribe.wav':'subscribe.wav'),volume:Number(options.volume)})
-}
-// One line for the Stream Alerts window, with the same wording as the alert itself.
-function alertText(event){
-  const who=event.actor?.displayName||(event.actor?.username?'@'+event.actor.username:'Someone')
-  if(event.platform==='youtube'){const n=Math.abs(event.delta);return (event.delta<0?'−':'+')+n+' '+(n===1?'subscriber':'subscribers')}
-  if(event.type==='gift')return (event.gift?.count||1)+' × '+(event.gift?.name||'Gift')+' · '+who+(Number.isSafeInteger(event.gift?.unitCoins)?' · '+(event.gift.count||1)*event.gift.unitCoins+' coins':'')
-  return (event.type==='heartme'?'Heart Me!':'New follower')+' · '+who
-}
-const feedSnapshot=name=>({epoch:alertEpoch+'-'+name,seq:feeds[name].seq,server_time:now(),events:feeds[name].events})
-function liveAlert(event){
-  const options=alertSettings()
-  if(!['follow','heartme','gift'].includes(event.type))return
-  if(!event.test&&(options.enabled!==true||options.tiktok===false))return
-  feedPush('tiktok',{platform:'tiktok',type:event.type,delta:1,actor:event.actor||{},gift:event.gift,test:event.test===true})
-}
-// YouTube subscribers: read every 30 s while YouTube is connected. The first reading is the reference: no alert at start.
-const ytState={counter:null,status:'waiting',checked:0,error:null,channel:null,timer:null}
-const YT_INTERVAL=30
-let ytBusy=null
-// One reading at a time: two at once would compare against the same old number and alert twice.
-function youtubeCheck(){return ytBusy??=youtubeRead().finally(()=>{ytBusy=null})}
-async function youtubeRead(){
-  clearTimeout(ytState.timer)
-  try{
-    const options=alertSettings()
-    if(!accounts.YouTube){Object.assign(ytState,{counter:null,status:'waiting',error:{message:'Connect YouTube in Settings → Accounts.'}});return}
-    if(options.youtube===false){ytState.status='waiting';ytState.error={message:'YouTube alerts are off in Settings → Alerts.'};return}
-    const result=await youtubeSubscribers(config.YouTube||{},accounts.YouTube,next=>save(config,{...accounts,YouTube:next}))
-    ytState.channel={title:result.title,handle:result.handle||'YouTube'}
-    if(result.counter!==null&&ytState.counter!==null&&result.counter!==ytState.counter&&options.enabled===true)
-      feedPush('youtube',{platform:'youtube',delta:result.counter-ytState.counter})
-    Object.assign(ytState,{counter:result.counter,status:'ready',checked:now(),
-      error:result.hidden?{message:'The subscriber count is hidden on this YouTube channel.'}:null})
-  }catch(error){ytState.status='error';ytState.error={message:'YouTube: '+error.message}}
-  finally{ytState.timer=setTimeout(()=>void youtubeCheck(),YT_INTERVAL*1000)}
-}
-function youtubeSnapshot(){
-  return {ok:true,...feedSnapshot('youtube'),counter:ytState.counter,status:ytState.status,interval:YT_INTERVAL,
-    checked_at:ytState.checked||null,next_check_in:ytState.checked?Math.max(0,YT_INTERVAL-(now()-ytState.checked)):YT_INTERVAL,
-    channel:ytState.channel,error:ytState.error}
-}
-const live=createLiveEvents({onEvent:liveAlert})
-const overlayServer=createOverlayServer({root:join(__dirname,'overlays'),live,
-  feeds:{tiktok:()=>feedSnapshot('tiktok'),youtube:youtubeSnapshot},
-  alertParams:()=>{const o=alertSettings();return {volume:String(Math.max(0,Math.min(100,Number(o.volume)||0))),
-    duration:String([4,6,8,10].includes(Number(o.duration))?Number(o.duration):6),...(o.counter===true?{counter:'1'}:{}),...(o.tiktok===false?{tiktok:'0'}:{})}}})
-let ttsEngine=null
-const tts=()=>ttsEngine??=createTTS({userData:app.getPath('userData'),send,fetch:url=>net.fetch(url)})
-const chat=createChat({send,fetch:(url,options)=>net.fetch(url,options),live})
+const chat=createChat({send,fetch:(url,options)=>net.fetch(url,options)})
 const chatTargets={}
 let chatTimer=null, chatRunning=false
 async function refreshChat(){
@@ -170,11 +106,8 @@ app.whenReady().then(()=>{
   window=new BrowserWindow({width:1460,height:960,minWidth:940,minHeight:680,backgroundColor:'#171319',title:'Pinkie Studio',icon:join(__dirname,existsSync(join(__dirname,'icon.png'))?'icon.png':'pink-family.png'),webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}})
   window.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   applyCaptureProtection()
-  live.configure(config.Boards||{})
-  void youtubeCheck()
-  overlayServer.start().catch(error=>void appendFile(join(app.getPath('userData'),'error_log.txt'),'['+new Date().toISOString()+'] Overlays: port '+overlayServer.port+' unavailable ('+error.code+')\n','utf8').catch(()=>{}))
   // Hidden player/overlay windows must not keep the app alive after the studio window closes.
-  window.on('closed',()=>{games.reset();windowsVolume.stop();chatRunning=false;clearTimeout(chatTimer);chat.stopAll();clearTimeout(ytState.timer);ttsEngine?.stop();overlayServer.stop();youtube.closeAll();for(const view of overlays.values())if(!view.isDestroyed())view.destroy()})
+  window.on('closed',()=>{games.reset();windowsVolume.stop();chatRunning=false;clearTimeout(chatTimer);chat.stopAll();youtube.closeAll();for(const view of overlays.values())if(!view.isDestroyed())view.destroy()})
   window.webContents.on('will-navigate',event=>event.preventDefault())
   const item=(label,page)=>({label,click:()=>send('menu',page)})
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -232,7 +165,7 @@ handle('log-error',async message=>{
 handle('settings',()=>config)
 // Settings → General: keep Pinkie Studio out of display / game (monitor) captures.
 function applyCaptureProtection(){try{if(window&&!window.isDestroyed())window.setContentProtection(Boolean(config.General?.hideFromCapture))}catch{}}
-handle('save',async next=>{save({...next,encoders:config.encoders||[],relays:config.relays||[]},accounts);applyCaptureProtection();live.configure(config.Boards||{});reloadAlertOverlays();void youtubeCheck();if(chatRunning)void refreshChat();await configureRequests()})
+handle('save',async next=>{save({...next,encoders:config.encoders||[],relays:config.relays||[]},accounts);applyCaptureProtection();if(chatRunning)void refreshChat();await configureRequests()})
 // Radio encoders and statistic relays (stored with the encrypted settings; passwords never leave main).
 const radio=createRadio({ffmpeg:()=>join(process.resourcesPath,'encoder','ffmpeg.exe'),send,
   log:line=>void appendFile(join(app.getPath('userData'),'error_log.txt'),'['+new Date().toISOString()+'] Radio: '+line+'\n','utf8').catch(()=>{})})
@@ -292,7 +225,6 @@ handle('login',async name=>{
   try{
     const account=await login(name,config[name]||{},url=>shell.openExternal(url),code=>send('notice','Cod Twitch: '+code))
     save(config,{...accounts,[name]:account})
-    if(name==='YouTube')void youtubeCheck()
     if(chatRunning){delete chatTargets[name.toLowerCase()];void refreshChat()}
     return account.label
   }finally{signingIn.delete(name)}
@@ -316,8 +248,7 @@ handle('logout',name=>{
   const next={...accounts}
   delete next[name]
   save(config,next)
-  if(name==='YouTube')void youtubeCheck()
-    if(chatRunning){delete chatTargets[name.toLowerCase()];void refreshChat()}
+  if(chatRunning){delete chatTargets[name.toLowerCase()];void refreshChat()}
 })
 function samError(error){
   const messages={ER_ACCESS_DENIED_ERROR:'MySQL rejected authentication. Check the credentials and access from this PC.',ER_BAD_DB_ERROR:'The selected server does not have this SAM database.',ECONNREFUSED:'MySQL refused the connection. Check the host and port.',ETIMEDOUT:'The MySQL connection timed out.',ENOTFOUND:'The MySQL hostname could not be resolved.'}
@@ -499,69 +430,42 @@ handle('overlay',async(raw,width,height)=>{
   view.ackFrame=()=>{awaitingFrame=false}
   return id
 })
-// New Settings → Alerts values reach the alert sources on reload (the page reads them from its address).
-function reloadAlertOverlays(){for(const view of overlays.values())if(!view.isDestroyed()&&view.webContents.getURL().includes('/alerts.html'))view.webContents.reload()}
-handle('overlay-url',page=>{
-  if(!['alerts.html','jar.html','likes.html'].includes(page))throw Error('Unknown overlay.')
-  return overlayServer.url(page)
-})
-handle('live-test',type=>{
-  if(['follow','heartme','gift'].includes(type))live.test(type)
-  else if(type==='increase'||type==='decrease')feedPush('youtube',{platform:'youtube',delta:type==='increase'?1:-1,test:true})
-})
-// For the Stream Alerts window: the same numbers as the control panel on pinkie.ro.
-handle('alerts-status',()=>{
-  const likes=live.likesSnapshot()
-  return {youtube:youtubeSnapshot(),tiktok:{status:likes.status,likes:likes.likes,ranked_users:likes.ranked_users,
-    handle:'@'+String(config.TikTok?.chatUser||accounts.TikTok?.username||'').replace(/^.*tiktok\.com\/@?|^@/i,'').split(/[/?#]/)[0]},
-    url:overlayServer.url('alerts.html')}
-})
-handle('live-reset',()=>live.reset())
-// Text to speech: Supertonic 3 in a worker thread; the WAV comes back to be played on the Special FX channel.
-handle('tts-status',()=>tts().status())
-handle('tts-download',async()=>{await tts().download();return tts().status()})
-handle('tts-speak',async options=>new Uint8Array(await tts().speak(options||{})))
-handle('tts-cancel',()=>tts().cancelAll())
 handle('overlay-ack',id=>overlays.get(id)?.ackFrame())
 handle('overlay-stop',id=>overlays.get(id)?.destroy())
-handle('stream-start',async(name,profile)=>{
-  if(!providers.has(name)||encoders.has(name))throw Error('This destination is already active.')
+// Live output: the studio window sends one program feed per orientation; every platform encodes it in its own FFmpeg.
+const encoderPath=()=>join(process.resourcesPath,'encoder','ffmpeg.exe')
+const hub=createStreamHub({encoder:encoderPath(),send})
+handle('output-profiles',()=>Object.fromEntries([...providers].map(name=>[name,outputProfile(name,config[name]||{})])))
+handle('feed-start',id=>hub.feedStart(String(id)))
+handle('feed-data',(id,data)=>{
+  if(data.byteLength>16*1024*1024)throw Error('Pachet video prea mare.')
+  hub.feedData(String(id),data)
+})
+handle('feed-stop',id=>hub.feedStop(String(id)))
+// Kick gives "rtmps://….global-contribute.live-video.net" without the port and application: add ":443/app".
+function ingestUrl(name,raw){
+  const endpoint=new URL(raw)
+  if(name==='Kick'&&endpoint.protocol==='rtmps:'){
+    if(!endpoint.port)endpoint.port='443'
+    if(!endpoint.pathname||endpoint.pathname==='/')endpoint.pathname='/app'
+  }
+  return endpoint.toString().replace(/\/$/,'')
+}
+handle('stream-start',async(name,feed)=>{
+  if(!providers.has(name)||hub.active(name)||starting.has(name))throw Error('This destination is already active.')
+  if(!existsSync(encoderPath()))throw Error('The bundled encoder is missing. Extract the full Pinkie Studio package again.')
   const target=config[name]||{}
-  const encoder=join(process.resourcesPath,'encoder','ffmpeg.exe')
-  if(!existsSync(encoder))throw Error('The bundled encoder is missing. Extract the full Pinkie Studio package again.')
-  encoders.set(name,null)
+  starting.add(name)
   try{
     // Manual URL+key (Advanced) wins; otherwise the authorized account provides them (and the live details).
     const keepAccount=next=>{save(config,{...accounts,[name]:next})}
     const {url,key,broadcastId}=target.url&&target.key?target:await streamCredentials(name,target,accounts[name],keepAccount)
-    if(broadcastId)liveBroadcasts.set(name,broadcastId)
     const endpoint=new URL(url)
     if(!['rtmp:','rtmps:'].includes(endpoint.protocol)||endpoint.username||endpoint.password||!key)throw Error('Enter the RTMP(S) URL and stream key.')
-    const destination=url.replace(/\/$/,'')+'/'+key
-    const hevc=Boolean(target.hevc??(name==='TikTok'))
-    const bitrate=Math.min(50000,Math.max(1000,Number(target.videoKbps)||(name==='TikTok'?12000:6000)))
-    const audio=Math.min(320,Math.max(96,Number(target.audioKbps)||(name==='TikTok'?256:192)))
-    const child=spawn(encoder,['-hide_banner','-loglevel','error','-f','webm','-i','pipe:0','-c:v',hevc?'hevc_nvenc':'h264_nvenc','-pix_fmt','yuv420p','-rc','cbr','-b:v',bitrate+'k','-maxrate',bitrate+'k','-bufsize',bitrate*2+'k','-g',String(profile.fps*2),'-c:a','aac','-b:a',audio+'k','-f','flv',destination],{windowsHide:true,stdio:['pipe','ignore','pipe']})
-    encoders.set(name,child)
-    let diagnostic=''
-    const redact=value=>value.split(destination).join('[destination]').split(url).join('[server]').split(key).join('[key]')
-    child.stderr.on('data',data=>{diagnostic=(diagnostic+data.toString()).slice(-4000)})
-    child.stdin.on('error',()=>{})
-    child.on('close',code=>{
-      if(encoders.get(name)!==child)return
-      encoders.delete(name)
-      liveBroadcasts.delete(name)
-      send('stream-exit',{name,message:code===0?'Encoder oprit.':redact(diagnostic)||'FFmpeg s-a oprit.'})
-    })
-    await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject)})
-  }catch(error){encoders.delete(name);throw error}
+    if(broadcastId)liveBroadcasts.set(name,broadcastId)
+    await hub.start(name,String(feed),outputProfile(name,target),{url:ingestUrl(name,url),key})
+  }finally{starting.delete(name)}
 })
-handle('stream-data',async(name,data)=>{
-  const child=encoders.get(name)
-  if(!child)throw Error('Encoderul nu este activ.')
-  if(data.byteLength>12*1024*1024)throw Error('Pachet video prea mare.')
-  await new Promise((resolve,reject)=>child.stdin.write(Buffer.from(data),error=>error?reject(Error('The encoder closed its input.')):resolve()))
-})
-handle('stream-stop',name=>{const child=encoders.get(name);if(child){child.stdin.end();const timer=setTimeout(()=>child.kill(),3000);child.once('close',()=>clearTimeout(timer))}})
-app.on('before-quit',()=>{youtube.closeAll();radio.stopAll();void requestServer.stop();loopback.stopAll();for(const folder of temporaryMedia.values()){try{require('node:fs').rmSync(folder,{recursive:true,force:true})}catch{}}for(const child of encoders.values())child?.kill()})
+handle('stream-stop',name=>{hub.stop(name);liveBroadcasts.delete(name)})
+app.on('before-quit',()=>{youtube.closeAll();radio.stopAll();void requestServer.stop();loopback.stopAll();for(const folder of temporaryMedia.values()){try{require('node:fs').rmSync(folder,{recursive:true,force:true})}catch{}}hub.killAll()})
 app.on('window-all-closed',()=>app.quit())
