@@ -136,18 +136,25 @@ async function rotation(settings, exclude = [], categoryID = 0) {
   const category = Number.isSafeInteger(categoryID) && categoryID > 0 ? categoryID : 0
   const skip = (ids.length ? ` AND ID NOT IN (${ids.map(() => '?').join(',')})` : '') +
     (category ? ' AND ID IN (SELECT songID FROM categorylist WHERE categoryID = ?)' : '')
+  // Order: the songs played least in the last 30 days (historylist), relative to their SAM weight:
+  // score = (plays + 1) × 50 / weight. Weight 50 (SAM's default) counts as is; a Power Hit (weight 100)
+  // may play twice as often; a low weight rarely. A small random part mixes near-equal scores, so the
+  // order is not the same every evening. The separation rules (artist, title) still come first.
   return useDb(settings, async connection => {
     const pick = async rules => {
       const [rows] = await connection.execute({
-        sql: `SELECT ID AS id, artist, title, filename AS path, duration AS durationMs, songtype FROM songlist
-          WHERE filename <> '' AND songtype = 'S' AND status = 0${skip}${rules}
-          ORDER BY -LOG(1 - RAND()) / GREATEST(weight, 1) LIMIT 20`, timeout: 5000},
+        sql: `SELECT s.ID AS id, s.artist, s.title, s.filename AS path, s.duration AS durationMs, s.songtype
+          FROM songlist s
+          LEFT JOIN (SELECT songID, COUNT(*) AS plays FROM historylist
+            WHERE date_played > NOW() - INTERVAL 30 DAY AND songID > 0 GROUP BY songID) h ON h.songID = s.ID
+          WHERE s.filename <> '' AND s.songtype = 'S' AND s.status = 0${skip.replace(/\bID\b/g, 's.ID')}${rules}
+          ORDER BY (COALESCE(h.plays, 0) + 1) * 50 / GREATEST(s.weight, 1) + RAND() * 0.6 LIMIT 20`, timeout: 5000},
         [...ids, ...(category ? [category] : []), ...(rules ? [title, artist, title] : [])])
       return rows.map(track)
     }
-    const strict = await pick(` AND (date_played IS NULL OR date_played < NOW() - INTERVAL ? MINUTE)
-      AND (date_artist_played IS NULL OR date_artist_played < NOW() - INTERVAL ? MINUTE)
-      AND (date_title_played IS NULL OR date_title_played < NOW() - INTERVAL ? MINUTE)`)
+    const strict = await pick(` AND (s.date_played IS NULL OR s.date_played < NOW() - INTERVAL ? MINUTE)
+      AND (s.date_artist_played IS NULL OR s.date_artist_played < NOW() - INTERVAL ? MINUTE)
+      AND (s.date_title_played IS NULL OR s.date_title_played < NOW() - INTERVAL ? MINUTE)`)
     return strict.length ? strict : pick('')
   })
 }

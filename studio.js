@@ -190,7 +190,9 @@ async function routeOutput(item,id){
     const player=new Audio()
     player.srcObject=destination.stream
     bus={id,destination,mix,player,users:new Set(),pending:0}
-    bus.ready=(async()=>{await player.setSinkId(id);await player.play()})()
+    // A player that has just started catches up on what queued while it was starting (it plays slightly fast,
+    // then settles): give it a moment before sound goes through it.
+    bus.ready=(async()=>{await player.setSinkId(id);await player.play();await new Promise(resolve=>setTimeout(resolve,700))})()
     hardwareBuses.set(id,bus)
   }
   bus.pending++
@@ -259,6 +261,29 @@ function removeChannel(item){
   renderMixer()
 }
 let sideUntil=0
+// LED meter like SAM, XSplit or a hardware mixer: dBFS from −48 to 0 in 2 dB segments, green up to −12,
+// yellow from −12 to −4, red in the last two segments, −4 to 0 (close to clipping). Fast rise, ~20 dB/s fall, peak hold for 1.5 s.
+const METER_FLOOR=-48
+function ledMeter(className=''){
+  const el=document.createElement('div')
+  el.className='led-meter '+className
+  el.setAttribute('role','meter');el.setAttribute('aria-valuemin',String(METER_FLOOR));el.setAttribute('aria-valuemax','0')
+  const lit=document.createElement('i'), hold=document.createElement('b')
+  el.append(lit,hold)
+  const meter={el,level:METER_FLOOR,peak:METER_FLOOR,peakAt:0,last:performance.now(),shown:-1,shownPeak:-1,
+    set(db){
+      const now=performance.now(), dt=Math.min(.25,(now-this.last)/1000)
+      this.last=now
+      const value=Math.max(METER_FLOOR,Math.min(0,Number.isFinite(db)?db:METER_FLOOR))
+      this.level=value>this.level?value:Math.max(value,this.level-20*dt)
+      if(value>=this.peak||now-this.peakAt>1500){this.peak=value;this.peakAt=now}
+      const steps=-METER_FLOOR/2, at=v=>Math.round((v-METER_FLOOR)/-METER_FLOOR*steps)
+      const on=at(this.level), top=Math.max(0,at(this.peak)-1)
+      if(on!==this.shown){this.shown=on;lit.style.clipPath='inset(0 '+(100-on/steps*100).toFixed(2)+'% 0 0)';el.setAttribute('aria-valuenow',this.level.toFixed(0))}
+      if(top!==this.shownPeak){this.shownPeak=top;hold.style.left=(top/steps*100).toFixed(2)+'%';hold.hidden=this.peak<=METER_FLOOR+1;hold.className=this.peak>-4?'red':this.peak>-12?'yellow':''}
+    }}
+  return meter
+}
 function updateMixerLevels(){
   const time=audio.currentTime
   for(const item of channels){
@@ -266,7 +291,7 @@ function updateMixerLevels(){
     let peak=0
     for(const sample of item.samples)peak=Math.max(peak,Math.abs(sample))
     const db=20*Math.log10(peak||.00001)
-    if(item.indicator)item.indicator.value=Math.max(0,db+60)
+    if(item.indicator)item.indicator.set(db)
     if(!item.route.gain.value||db < -38)continue
     if(item.ducker)sideUntil=time+.24
   }
@@ -298,10 +323,9 @@ function renderMixer(){
     badge.className='channel-role'
     badge.textContent={mic:'MIC',music:'DECK',loopback:'OUT',input:'LINE',fx:'FX'}[item.role]||'SRC'
     box.prepend(badge)
-    const meter=document.createElement('meter')
-    meter.max=60
+    const meter=ledMeter('channel-meter')
     item.indicator=meter
-    box.append(meter)
+    box.append(meter.el)
     const level=slider(box,'',0,1.5,.01,item.gain.gain.value,value=>{
       item.gain.gain.value=value
       readout.textContent=levelText()
@@ -1351,6 +1375,8 @@ for(const letter of ['A','B']){
   for(const event of ['playing','pause','ended','waiting','emptied','error']){
     deck.audioElement.addEventListener(event,updateNowPlaying)
   }
+  // Manual mode: a song that plays to its end leaves the deck empty (Auto DJ does this after its crossfade).
+  deck.audioElement.addEventListener('ended',()=>{if(!autoSession&&deck.element===deck.audioElement)unloadDeck(deck)})
   deck.audioElement.addEventListener('error',()=>{
     if(deck.url&&deck.element.error)playbackError({name:deck.label.textContent,path:deck.path},
       Error(deck.element.error.message||'Media error '+deck.element.error.code))
@@ -1491,6 +1517,19 @@ async function loadDeck(deck,file){
   deck.label.textContent=file.name
   if(url!==file.url)await api.release(file.url).catch(()=>{})
   if(old&&!old.startsWith('youtube:'))await api.release(old).catch(()=>{})
+}
+// A deck whose song has finished (or has been mixed out into the other deck) is emptied, as in SAM.
+function unloadDeck(deck){
+  if(!deck.url&&!deck.youtube)return
+  leaveYouTube(deck)
+  deck.element.pause()
+  const old=deck.url
+  deck.track=null;deck.url=null;deck.path=null;deck.logged=false;deck.used=false;deck.tailScan=null
+  deck.audioElement.removeAttribute('src')
+  deck.audioElement.load()
+  deck.label.textContent='No track loaded'
+  if(old&&!old.startsWith('youtube:'))void api.release(old).catch(()=>{})
+  updateNowPlaying()
 }
 let draggedTrack
 function enqueue(track,index=queue.length){
@@ -2023,6 +2062,7 @@ async function autoTick(session){
       crossfade()
       from.element.pause()
       if(handoff){clearInterval(handoff.timer);handoff=null}
+      unloadDeck(from)
     }
     if(!duration)finish()
     else{
@@ -3674,7 +3714,7 @@ async function youtubeFeed(deck){
   if(!feed){
     feed={ready:(async()=>{
       await pcmWorklet()
-      const node=new AudioWorkletNode(audio,'pcm-player',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{target:.3,max:1.2}})
+      const node=new AudioWorkletNode(audio,'pcm-player',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{target:.6,max:2,ceiling:2}})
       node.connect(deck.channel.processing.input)
       node.connect(deck.channel.pfl)
       feed.node=node
@@ -4468,7 +4508,9 @@ $('windows-menu').addEventListener('beforetoggle',event=>{
   const strips={}
   for(const box of document.querySelectorAll('#win-volume .win-vol')){
     const flow=box.dataset.flow
-    const strip={box,input:box.querySelector('input'),mute:box.querySelector('.win-mute'),bar:box.querySelector('.win-meter i'),level:0,dragging:false,state:null,sent:0}
+    const led=ledMeter('win-led')
+    box.querySelector('.win-meter').replaceWith(led.el)
+    const strip={box,input:box.querySelector('input'),mute:box.querySelector('.win-mute'),led,dragging:false,state:null,sent:0}
     strips[flow]=strip
     strip.input.addEventListener('pointerdown',()=>{strip.dragging=true})
     window.addEventListener('pointerup',()=>{strip.dragging=false})
@@ -4498,11 +4540,9 @@ $('windows-menu').addEventListener('beforetoggle',event=>{
       strip.box.classList.toggle('muted',Boolean(state?.mute))
       strip.box.classList.toggle('missing',!state)
       if(state&&!strip.dragging&&performance.now()-strip.sent>400)strip.input.value=String(Math.round(state.volume*100))
-      // Peak meter: quick attack, slow release; dB-like scale.
+      // Windows reports the peak as 0…1 of full scale: shown in dBFS on the LED meter.
       const peak=state&&!state.mute?state.peak:0
-      const target=peak>0?Math.max(0,1+Math.log10(peak)/3):0
-      strip.level=target>strip.level?target:Math.max(target,strip.level-.06)
-      strip.bar.style.transform='scaleX('+strip.level.toFixed(3)+')'
+      strip.led.set(peak>0?20*Math.log10(peak):-Infinity)
       strip.box.title=tooltip(flow,state,Number(strip.input.value))
       strip.mute.setAttribute('aria-pressed',String(Boolean(state?.mute)))
     }
@@ -4593,6 +4633,9 @@ bind($('mixer-settings'),()=>showSettings('Audio'))
 loadWorkspace()
 renderScenes()
 void restoreVisualSources()
+// Both decks get their mixer channel and output at start-up, so the first song does not start on an output
+// that is itself still starting (that gave a high, then falling pitch and short gaps on the first song).
+setTimeout(()=>{for(const deck of decks)void deckAudio(deck).catch(error=>logError(error.message))},1500)
 if(pendingAudio.length){
   void restoreAudioSources(true)
   document.addEventListener('pointerdown',()=>{if(audio?.state==='suspended')void audio.resume().catch(error=>logError(error.message))},{once:true})

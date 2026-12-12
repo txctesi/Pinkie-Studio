@@ -392,3 +392,14 @@ main .win{padding:0!important;margin:0!important;border-radius:4px}
 .format-switch svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2}
 .format-switch button[aria-pressed="true"] svg{fill:currentColor;fill-opacity:.25}
 .format-switch button:focus-visible{outline:2px solid #ddb599;outline-offset:-2px}
+
+/* LED meters (mixer channels, Windows volume): 2 dB segments; green < −12 dBFS, yellow −12…−4, red −4…0 */
+.led-meter{position:relative;height:6px;margin:3px 0;background:repeating-linear-gradient(90deg,#24212b 0 calc(100%/24 - 1px),#0f0d12 calc(100%/24 - 1px) calc(100%/24));border-radius:1px;overflow:hidden}
+.led-meter i{position:absolute;inset:0;clip-path:inset(0 100% 0 0);
+  background:repeating-linear-gradient(90deg,transparent 0 calc(100%/24 - 1px),#0f0d12 calc(100%/24 - 1px) calc(100%/24)),
+    linear-gradient(90deg,#2fbf71 0 75%,#e6c229 75% 91.667%,#ef4a4a 91.667%)}
+.led-meter b{position:absolute;top:0;bottom:0;width:calc(100%/24 - 1px);background:#2fbf71}
+.led-meter b.yellow{background:#e6c229}.led-meter b.red{background:#ef4a4a}
+.channel-strip .led-meter{grid-column:1/-1}
+.win-vol .led-meter{height:4px;margin:0}
+.win-vol.muted .led-meter i,.win-vol.muted .led-meter b{opacity:.3}

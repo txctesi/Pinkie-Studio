@@ -52,8 +52,12 @@ class PcmPlayer extends AudioWorkletProcessor {
     this.ceiling = Math.round(sampleRate * (o.ceiling || 1)) * 2
     this.buffering = true
     this.played = false
+    // Clock drift: the source (another window's audio clock, a capture) never runs at exactly this context's
+    // rate, so the queue would slowly empty (a gap minutes into a song) or fill. Playback speed follows the
+    // queue level by at most ±0.3% (~5 cents, inaudible), interpolating between samples.
+    this.frac = 0; this.ratio = 1
     this.port.onmessage = ({data}) => {
-      if (data === 'flush') { this.read = this.write = this.fill = 0; this.buffering = true; this.played = false; return }
+      if (data === 'flush') { this.read = this.write = this.fill = 0; this.frac = 0; this.ratio = 1; this.buffering = true; this.played = false; return }
       // A direct MessagePort from the source process: audio arrives here without the window's thread.
       if (data?.port) { this.input?.close?.(); this.input = data.port; this.input.onmessage = event => this.push(event.data); return }
       this.push(data)
@@ -76,17 +80,22 @@ class PcmPlayer extends AudioWorkletProcessor {
   process(_inputs, outputs) {
     const out = outputs[0], left = out[0], right = out[1] || out[0]
     if (this.buffering) return true
+    // Once per block: steer toward the target level (smoothed, so the speed never jumps).
+    const error = (this.fill - this.target) / this.target
+    const wanted = 1 + Math.max(-0.003, Math.min(0.003, error * 0.006))
+    this.ratio += (wanted - this.ratio) * 0.02
     for (let i = 0; i < left.length; i++) {
-      if (this.fill < 2) {
+      if (this.fill < 4) {
         // Underrun after playback started: wait for a bigger cushion next time.
         if (this.played) this.target = Math.min(this.ceiling, Math.round(this.target * 1.5 / 2) * 2)
-        this.buffering = true; left.fill(0, i); if (right !== left) right.fill(0, i); break
+        this.buffering = true; this.frac = 0; left.fill(0, i); if (right !== left) right.fill(0, i); break
       }
       this.played = true
-      left[i] = this.ring[this.read]
-      right[i] = this.ring[(this.read + 1) % this.size]
-      this.read = (this.read + 2) % this.size
-      this.fill -= 2
+      const next = (this.read + 2) % this.size, a = this.frac
+      left[i] = this.ring[this.read] * (1 - a) + this.ring[next] * a
+      right[i] = this.ring[(this.read + 1) % this.size] * (1 - a) + this.ring[(next + 1) % this.size] * a
+      this.frac += this.ratio
+      while (this.frac >= 1) { this.read = (this.read + 2) % this.size; this.fill -= 2; this.frac -= 1 }
     }
     return true
   }
