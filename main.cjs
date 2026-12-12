@@ -301,6 +301,19 @@ handle('sam-song-update',async(songID,tags,writeFile)=>{
   return {file:true}
 })
 handle('sam-type',type=>samCatalog.byType(config.sam,type).catch(samError))
+handle('sam-queue',items=>{
+  if(config.sam?.queuePublish===false)return 0
+  const text=(value,max)=>String(value??'').replace(/[\u0000-\u001f]/g,' ').trim().slice(0,max)
+  const list=(Array.isArray(items)?items:[]).slice(0,100).map(item=>{
+    const songID=Number.isSafeInteger(item?.songID)&&item.songID>0?item.songID:0
+    const videoId=/^[A-Za-z0-9_-]{11}$/.test(item?.videoId||'')?item.videoId:''
+    return {songID,requestID:Number.isSafeInteger(item?.requestID)&&item.requestID>0?item.requestID:0,requested:item?.requested===true,
+      source:videoId?'youtube':'sam',artist:text(item?.artist,255),title:text(item?.title,255),
+      durationMs:Math.max(0,Math.min(86400000,Math.round(Number(item?.durationMs)||0))),
+      picture:videoId?'https://i.ytimg.com/vi/'+videoId+'/mqdefault.jpg':'',requester:text(item?.requester,100)}
+  }).filter(item=>item.songID>0||item.source==='youtube')
+  return samCatalog.syncQueue(config.sam,list).catch(samError)
+})
 handle('sam-played',(songID,requestID)=>{
   if(!Number.isSafeInteger(songID)||songID<1)return false
   return samCatalog.played(config.sam,songID,Number.isSafeInteger(requestID)&&requestID>0?requestID:0).catch(samError)

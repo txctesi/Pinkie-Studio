@@ -1687,7 +1687,34 @@ $('id3-form').addEventListener('submit',async event=>{
     $('id3-status').textContent=result?.file?'Saved in the SAM library and in the file.':'Saved in the SAM library.'
   }catch(error){$('id3-status').textContent=cleanError(error)}
 })
+// The queue goes to the SAM database for the website's "Coming Up" (SAM songs and YouTube songs) shortly after
+// it changes, and again every 4 minutes so the website knows Studio is still the one playing. Nothing is written
+// at start-up until Studio's queue has had something in it, so a SAM still playing is not emptied by opening Studio.
+let queueSent=null, queueTimer=null
+function queueItem(entry){
+  const youtube=entry.source==='youtube'
+  let artist=entry.artist||'', title=entry.title||''
+  if(youtube||!title){
+    const clean=radioTitle(entry.name||'')
+    const split=clean.match(/^(.+?)\s+[-–—]\s+(.+)$/)
+    artist=split?split[1].trim():artist;title=split?split[2].trim():clean
+  }
+  return {songID:Number.isSafeInteger(entry.songID)&&entry.songID>0?entry.songID:0,requestID:entry.requestID>0?entry.requestID:0,
+    requested:Boolean(entry.requestID||entry.requester),videoId:youtube?entry.videoId:'',artist,title,durationMs:entry.durationMs||0,requester:entry.requester||''}
+}
+function publishQueue(force=false){
+  const items=queue.map(queueItem).filter(item=>item.songID>0||item.videoId)
+  const signature=JSON.stringify(items)
+  if((!force&&signature===queueSent)||(queueSent===null&&!items.length))return
+  clearTimeout(queueTimer)
+  queueTimer=setTimeout(()=>{
+    queueSent=signature
+    void api['sam-queue'](items).catch(error=>{queueSent=null;logError('SAM queue: '+error.message)})
+  },400)
+}
+setInterval(()=>{if(queueSent&&queueSent!=='[]')publishQueue(true)},240000)
 function renderQueue(){
+  publishQueue()
   const panel=$('queue')
   panel.replaceChildren()
   $('queue-count').textContent=queue.length?String(queue.length):''
@@ -2610,7 +2637,7 @@ async function renderAccounts(){
 }
 const groups={
   General:{hideFromCapture:'Hide Pinkie Studio from display and game (monitor) capture',confirmLive:'Ask for confirmation on LIVE and STOP'},
-  sam:{host:'Server MySQL',port:'Port',database:'Database',user:'Username',password:'Password',artistMinutes:'Artist separation (minutes)',titleMinutes:'Title separation (minutes)',reqEnabled:'Accept SAM-compatible requests (/req/)',reqPort:'Request port',reqAllow:'Allowed request IPs (comma separated)'},
+  sam:{host:'Server MySQL',port:'Port',database:'Database',user:'Username',password:'Password',artistMinutes:'Artist separation (minutes)',titleMinutes:'Title separation (minutes)',queuePublish:'Publish the queue to SAM (Coming Up on the website)',reqEnabled:'Accept SAM-compatible requests (/req/)',reqPort:'Request port',reqAllow:'Allowed request IPs (comma separated)'},
   YouTube:{liveTitle:'Live title',liveDescription:'Description',liveCategory:'Category',livePrivacy:'Visibility',liveTags:'Tags (comma separated)',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',apiKey:'Data API key (music search)',embedReferrer:'Embed referrer (your website)',clientId:'OAuth Client ID',clientSecret:'OAuth Client Secret',streamId:'Existing stream ID',url:'URL RTMP(S)',key:'Stream key'},
   Twitch:{liveTitle:'Live title',liveCategory:'Category',liveTags:'Tags (comma separated, max 10)',liveLanguage:'Stream language',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',clientId:'OAuth Client ID',url:'URL RTMP(S)',key:'Stream key'},
   TikTok:{chatUser:'TikTok @username (for the live chat)',url:'URL RTMP(S)',key:'Stream key',codec:'Video codec',resolution:'Resolution',fps:'Frame rate',videoKbps:'Video bitrate',audioKbps:'Audio bitrate',sampleRate:'Audio sample rate',clientId:'Login Kit Client Key',clientSecret:'Login Kit Client Secret',callbackPort:'Callback port'},
@@ -2665,13 +2692,14 @@ function renderSettings(){
       const choices=outputChoices[group+'.'+key]||outputChoices[key]
       const input=document.createElement(choices?'select':'input'),label=document.createElement('label')
       input.name=group+'.'+key
-      if(!choices)input.type=['reqEnabled','hideFromCapture','confirmLive'].includes(key)?'checkbox':['password','clientSecret','key','apiKey'].includes(key)?'password':'text'
+      if(!choices)input.type=['reqEnabled','queuePublish','hideFromCapture','confirmLive'].includes(key)?'checkbox':['password','clientSecret','key','apiKey'].includes(key)?'password':'text'
       // Output choices saved before 0.19 had no Auto: they show (and work) as Auto until saved again.
       const value=OUTPUT_KEYS.includes(key)&&settings[group]?.codec===undefined?'auto':settings[group]?.[key]
       if(choices){
         input.replaceChildren(...choices.map(([option,text])=>new Option(text,option)))
         input.value=choices.some(([option])=>option===String(value))?String(value):outputDefaults(group)[key]
-      }else if(key==='reqEnabled'||key==='hideFromCapture')input.checked=value===true
+      }else if(key==='queuePublish')input.checked=value!==false
+      else if(key==='reqEnabled'||key==='hideFromCapture')input.checked=value===true
       else if(key==='confirmLive')input.checked=value!==false
       else input.value=value??(group==='sam'&&key==='port'?'3306':group==='sam'&&key==='database'?'samdb':group==='sam'&&key==='artistMinutes'?'45':group==='sam'&&key==='titleMinutes'?'120':group==='sam'&&key==='reqPort'?'1221':group==='TikTok'&&key==='callbackPort'?'17856':group==='Kick'&&key==='callbackPort'?'17857':'')
       label.append(title,input)

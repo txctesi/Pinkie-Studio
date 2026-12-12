@@ -353,4 +353,48 @@ async function songUpdate(settings, songID, tags) {
   })
 }
 
-module.exports = {categoryAdd, categoryRemove, songDelete, songInfo, songUpdate, youtubeRequests, youtubeRequestStatus, test, catalog, types, playedExternal, categories, categorySongs, history, rotation, byType, request, requestName, requestStatus, played, pending}
+// Studio's queue for the website's "Coming Up". SAM songs also go to SAM's queuelist (songID + sortID, as SAM
+// writes it), so anything that reads SAM keeps working. The whole queue, YouTube songs included (they have no
+// songlist row), goes to studio_queue with its own artist/title; the website prefers it while it is fresh
+// (updated_at, refreshed by Studio every few minutes). Each list is replaced at once.
+let queueColumns = null, studioQueueReady = false
+async function syncQueue(settings, items) {
+  return useDb(settings, async connection => {
+    if (!queueColumns) {
+      const [columns] = await connection.query({sql: 'SHOW COLUMNS FROM queuelist', timeout: 5000})
+      queueColumns = new Set(columns.map(column => column.Field))
+    }
+    if (!studioQueueReady) {
+      await connection.query({sql: `CREATE TABLE IF NOT EXISTS studio_queue (
+          position INT NOT NULL PRIMARY KEY, songID INT NOT NULL DEFAULT 0, requestID INT NOT NULL DEFAULT 0,
+          requested TINYINT NOT NULL DEFAULT 0, source VARCHAR(16) NOT NULL DEFAULT 'sam',
+          artist VARCHAR(255) NOT NULL DEFAULT '', title VARCHAR(255) NOT NULL DEFAULT '', duration INT NOT NULL DEFAULT 0,
+          picture VARCHAR(255) NOT NULL DEFAULT '', requester VARCHAR(100) NOT NULL DEFAULT '',
+          updated_at DATETIME NOT NULL) DEFAULT CHARSET=utf8mb4`, timeout: 5000})
+      studioQueueReady = true
+    }
+    const withRequest = queueColumns.has('requestID')
+    const sam = items.filter(item => item.songID > 0)
+    await connection.beginTransaction()
+    try {
+      await connection.query({sql: 'DELETE FROM queuelist', timeout: 5000})
+      for (const [index, item] of sam.entries()) {
+        await connection.execute({
+          sql: withRequest ? 'INSERT INTO queuelist (songID, sortID, requestID) VALUES (?, ?, ?)' : 'INSERT INTO queuelist (songID, sortID) VALUES (?, ?)',
+          timeout: 5000}, withRequest ? [item.songID, index + 1, item.requestID || 0] : [item.songID, index + 1])
+      }
+      await connection.query({sql: 'DELETE FROM studio_queue', timeout: 5000})
+      for (const [index, item] of items.entries()) {
+        await connection.execute({
+          sql: `INSERT INTO studio_queue (position, songID, requestID, requested, source, artist, title, duration, picture, requester, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`, timeout: 5000},
+          [index + 1, item.songID, item.requestID || 0, item.requested ? 1 : 0, item.source, item.artist, item.title,
+            item.durationMs, item.picture, item.requester])
+      }
+      await connection.commit()
+    } catch (error) { await connection.rollback().catch(() => {}); throw error }
+    return items.length
+  })
+}
+
+module.exports = {syncQueue, categoryAdd, categoryRemove, songDelete, songInfo, songUpdate, youtubeRequests, youtubeRequestStatus, test, catalog, types, playedExternal, categories, categorySongs, history, rotation, byType, request, requestName, requestStatus, played, pending}
