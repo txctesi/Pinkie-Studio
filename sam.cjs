@@ -336,8 +336,27 @@ async function songInfo(settings, songID) {
     const row = Object.fromEntries(Object.entries(rows[0]).map(([key, value]) => [key.toLowerCase(), value]))
     const tags = {}
     for (const key of TAG_COLUMNS) if (key in row) tags[key] = row[key] == null ? '' : String(row[key])
+    const stats = await playStats(connection, song)
     return {id: song, path: String(row.filename || ''), durationMs: Number(row.duration) || 0, bitrate: Number(row.bitrate) || 0,
-      samplerate: Number(row.samplerate) || 0, songtype: String(row.songtype || 'S'), tags}
+      samplerate: Number(row.samplerate) || 0, songtype: String(row.songtype || 'S'), tags,
+      weight: Number.isFinite(Number(row.weight)) ? Number(row.weight) : null, ...stats}
+  })
+}
+// Plays in the last 30 days (what the rotation counts) and the last play, from historylist.
+async function playStats(connection, song) {
+  const [[row]] = await connection.execute({sql: `SELECT
+      (SELECT COUNT(*) FROM historylist WHERE songID = ? AND date_played > NOW() - INTERVAL 30 DAY) AS plays,
+      (SELECT MAX(date_played) FROM historylist WHERE songID = ?) AS lastPlayed`, timeout: 5000}, [song, song])
+  const last = row?.lastPlayed ? new Date(row.lastPlayed) : null
+  return {plays30: Number(row?.plays) || 0, lastPlayed: last && !Number.isNaN(last.getTime()) ? last.toISOString() : null}
+}
+// For the tooltip on a song: weight and plays only (one small query, cached by the window).
+async function songStats(settings, songID) {
+  const song = songId(songID)
+  return useDb(settings, async connection => {
+    const [rows] = await connection.execute({sql: 'SELECT weight FROM songlist WHERE ID = ? LIMIT 1', timeout: 5000}, [song])
+    if (!rows.length) throw Error('This track is no longer in the SAM library.')
+    return {weight: Number.isFinite(Number(rows[0].weight)) ? Number(rows[0].weight) : null, ...await playStats(connection, song)}
   })
 }
 async function songUpdate(settings, songID, tags) {
@@ -353,6 +372,13 @@ async function songUpdate(settings, songID, tags) {
       if (key === 'albumyear') value = /^\d{4}$/.test(value) ? value : ''
       sets.push(mysql.escapeId(columns.get(key)) + ' = ?')
       values.push(key === 'albumyear' ? (value ? Number(value) : 0) : value)
+    }
+    // Weight (SAM: 0-100, 50 = normal, over 75 = Power Hit).
+    if (tags && 'weight' in tags && columns.has('weight')) {
+      const weight = Number(tags.weight)
+      if (!Number.isFinite(weight) || weight < 0 || weight > 100) throw Error('Weight must be between 0 and 100.')
+      sets.push(mysql.escapeId(columns.get('weight')) + ' = ?')
+      values.push(Math.round(weight * 10) / 10)
     }
     if (!sets.length) return false
     await connection.execute({sql: 'UPDATE songlist SET ' + sets.join(', ') + ' WHERE ID = ?', timeout: 5000}, [...values, song])
@@ -404,4 +430,4 @@ async function syncQueue(settings, items) {
   })
 }
 
-module.exports = {syncQueue, categoryAdd, categoryRemove, songDelete, songInfo, songUpdate, youtubeRequests, youtubeRequestStatus, test, catalog, types, playedExternal, categories, categorySongs, history, rotation, byType, request, requestName, requestStatus, played, pending}
+module.exports = {songStats, syncQueue, categoryAdd, categoryRemove, songDelete, songInfo, songUpdate, youtubeRequests, youtubeRequestStatus, test, catalog, types, playedExternal, categories, categorySongs, history, rotation, byType, request, requestName, requestStatus, played, pending}

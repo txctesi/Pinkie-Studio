@@ -404,3 +404,6 @@ main .win{padding:0!important;margin:0!important;border-radius:4px}
 .win-vol .led-meter{height:4px;margin:0}
 .win-vol.muted .led-meter i,.win-vol.muted .led-meter b{opacity:.3}
 #processing-controls .sam-preset-bar{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
+
+/* Weight in the song info window: SAM library only */
+#id3-fields .id3-weight small{display:block;color:#a5aa99;font-size:11px;margin-top:3px}

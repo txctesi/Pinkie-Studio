@@ -1599,8 +1599,35 @@ function selectTrack(list,item,element){
   element?.classList.add('track-selected')
   selectedTrack={list,item}
 }
+// Hover on a SAM song: weight and plays in the last 30 days, asked from SAM only for the song under the
+// mouse (after a short pause) and kept for a minute; no column is added to any list.
+const songStatsCache=new Map()
+function weightText(weight){return weight===null?'Weight: —':'Weight '+weight+(weight>75?' · Power Hit':'')}
+function playsText(stats){
+  const last=stats.lastPlayed?new Date(stats.lastPlayed):null
+  return 'Played '+stats.plays30+'× in the last 30 days'+(last?' · last '+last.toLocaleString('ro-RO',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}):'')
+}
+function hoverStats(box,item){
+  let timer=null
+  box.addEventListener('mouseenter',()=>{
+    const id=trackSongId(item)
+    if(!id)return
+    const cached=songStatsCache.get(id)
+    if(cached&&Date.now()-cached.at<60000){box.title=cached.text;return}
+    timer=setTimeout(async()=>{
+      try{
+        const stats=await api['sam-song-stats'](id)
+        const text=(item.name||'')+'\n'+weightText(stats.weight)+'\n'+playsText(stats)
+        songStatsCache.set(id,{text,at:Date.now()})
+        if(box.matches(':hover'))box.title=text
+      }catch{}
+    },450)
+  })
+  box.addEventListener('mouseleave',()=>clearTimeout(timer))
+}
 function trackRow(box,list,item){
   box.classList.add('track-row')
+  hoverStats(box,item)
   if(selectedTrack?.list===list&&(selectedTrack.item===item||(list!=='queue'&&trackSongId(selectedTrack.item)&&trackSongId(selectedTrack.item)===trackSongId(item))))box.classList.add('track-selected')
   box.addEventListener('click',event=>{if(event.target.closest('button'))return;selectTrack(list,item,box)})
   box.addEventListener('contextmenu',event=>{event.preventDefault();selectTrack(list,item,box);showTrackMenu(list,item,event.clientX,event.clientY)})
@@ -1706,6 +1733,16 @@ async function openTagEditor(track){
       label.append(labels[key]||key,input)
       $('id3-fields').append(label)
     }
+    // Weight lives only in the SAM library (it is not a file tag); 0-100, 50 = normal, over 75 = Power Hit.
+    if(info.weight!==null&&info.weight!==undefined){
+      const label=document.createElement('label'), input=document.createElement('input'), note=document.createElement('small')
+      input.name='weight';input.type='number';input.min='0';input.max='100';input.step='1';input.value=String(info.weight)
+      const show=()=>{note.textContent=(Number(input.value)>75?'Power Hit · ':'')+'SAM library only · '+playsText(info)}
+      input.addEventListener('input',show);show()
+      label.className='id3-weight'
+      label.append('Weight',input,note)
+      $('id3-fields').append(label)
+    }
     $('id3-file').textContent=info.path+' · '+formatTime(info.durationMs/1000)+(info.bitrate?' · '+info.bitrate+' kbps':'')+(info.samplerate?' · '+info.samplerate+' Hz':'')
     $('id3-status').textContent=''
   }catch(error){$('id3-status').textContent=cleanError(error)}
@@ -1717,6 +1754,7 @@ $('id3-form').addEventListener('submit',async event=>{
   $('id3-status').textContent='Saving…'
   try{
     const result=await api['sam-song-update'](id,tags,$('id3-write').checked)
+    songStatsCache.delete(id)
     const name=[tags.artist,tags.title].filter(Boolean).join(' · ')
     if(name){
       for(const item of catalog)if(item.id===id){item.name=name;item.artist=tags.artist;item.title=tags.title;item.searchKey=searchable(name)}

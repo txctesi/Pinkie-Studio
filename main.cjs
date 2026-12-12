@@ -274,10 +274,13 @@ handle('sam-category-add',(songID,categoryID)=>samCatalog.categoryAdd(config.sam
 handle('sam-category-remove',(songID,categoryID)=>samCatalog.categoryRemove(config.sam,songID,categoryID).catch(samError))
 handle('sam-song-delete',songID=>samCatalog.songDelete(config.sam,songID).catch(samError))
 handle('sam-song-info',songID=>samCatalog.songInfo(config.sam,songID).catch(samError))
+handle('sam-song-stats',songID=>samCatalog.songStats(config.sam,songID).catch(samError))
 handle('sam-song-update',async(songID,tags,writeFile)=>{
   const clean={}
   for(const key of ['artist','title','album','albumyear','genre','composer','label','comments'])if(typeof tags?.[key]==='string')clean[key]=tags[key]
-  await samCatalog.songUpdate(config.sam,songID,clean).catch(samError)
+  // Weight goes only to the SAM library (songlist), never into the file's tags.
+  const weight=tags?.weight!==undefined&&tags.weight!==''?{weight:Number(tags.weight)}:{}
+  await samCatalog.songUpdate(config.sam,songID,{...clean,...weight}).catch(samError)
   if(!writeFile)return {file:false}
   const info=await samCatalog.songInfo(config.sam,songID).catch(samError)
   const path=info.path
