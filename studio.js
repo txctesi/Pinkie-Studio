@@ -3430,6 +3430,33 @@ function parseSamPreset(text){
   })
   return settings
 }
+// A Studio preset is the processing settings as JSON. Every value is checked and clamped as when it is
+// edited in the window; anything missing keeps its default.
+function parseStudioPreset(text){
+  let data
+  try{data=JSON.parse(text)}catch{throw Error('Choose a Pinkie Studio preset (.json) or a SAM .agc preset.')}
+  if(data?.app!=='Pinkie Studio'||data?.type!=='processing'||typeof data.settings!=='object')throw Error('Choose a Pinkie Studio preset (.json) or a SAM .agc preset.')
+  const source=data.settings, settings=newDynamics()
+  const num=(value,fallback,min,max)=>Number.isFinite(Number(value))?Math.max(min,Math.min(max,Number(value))):fallback
+  settings.enabled=source.enabled===true
+  settings.ceiling=num(source.ceiling,settings.ceiling,-24,0)
+  settings.output=num(source.output,settings.output,-60,24)
+  settings.drive=num(source.drive,settings.drive,-24,24)
+  const agc=source.agc||{}
+  settings.agc={enabled:agc.enabled===true,target:num(agc.target,-20,-60,0),gate:num(agc.gate,-48,-100,0),boost:num(agc.boost,12,0,30)}
+  settings.bands.forEach((band,index)=>{
+    const from=Array.isArray(source.bands)?source.bands[index]||{}:{}
+    if(from.gain!==undefined)band.gain=num(from.gain,0,-24,24)
+    if(dynamicsModes.includes(from.mode))band.mode=from.mode
+    for(const mode of dynamicsModes){
+      const stage=from[mode]||{}, target=band[mode]
+      if(typeof stage.enabled==='boolean')target.enabled=stage.enabled
+      for(const [key,min,max] of [['threshold',-100,0],['ratio',1,100],['attack',.1,5000],['release',1,10000],['hold',0,5000],['gain',-24,24]])
+        if(stage[key]!==undefined)target[key]=num(stage[key],target[key]??0,min,max)
+    }
+  })
+  return settings
+}
 function renderProcessing(){
   const panel=$('processing-controls')
   panel.replaceChildren()
@@ -3440,19 +3467,35 @@ function renderProcessing(){
   panel.append(presetBar)
   const picker=document.createElement('input')
   picker.type='file'
-  picker.accept='.agc,application/xml,text/xml'
+  picker.accept='.agc,.json,application/xml,text/xml,application/json'
   picker.hidden=true
   presetBar.append(picker)
   button(presetBar,'Load preset',()=>picker.click())
+  button(presetBar,'Save preset',async()=>{
+    const text=JSON.stringify({app:'Pinkie Studio',type:'processing',version:1,settings:stage.settings},null,2)
+    if(await api['preset-save'](stage.title||'Processing',text)){stage.presetNotice='Preset saved.';renderProcessing()}
+  })
+  button(presetBar,'Load defaults',async()=>{
+    if(!confirm('Reset every Processing value to the defaults? Processing and AGC stay on or off as they are now.'))return
+    const fresh=newDynamics()
+    fresh.enabled=stage.settings.enabled;fresh.agc.enabled=stage.settings.agc?.enabled===true
+    stage.settings=fresh
+    await enableDynamics(stage)
+    stage.presetNotice='Defaults loaded.'
+    saveWorkspace()
+    if(processingStage===stage)renderProcessing()
+  })
   picker.onchange=async()=>{
     const file=picker.files[0]
     if(!file)return
     const previous=stage.settings
     try{
       if(file.size>262144)throw Error('The preset exceeds 256 KB.')
-      stage.settings=parseSamPreset(await file.text())
+      const text=await file.text()
+      const studio=/\.json$/i.test(file.name)
+      stage.settings=studio?parseStudioPreset(text):parseSamPreset(text)
       await enableDynamics(stage)
-      stage.presetNotice='Loaded '+file.name+'. Stereo Expander, Bass EQ, Pre-emphasis, Dual Band, Links and secondary Attack/Release are skipped. Clipper maps to output ceiling.'
+      stage.presetNotice=studio?'Loaded '+file.name+'.':'Loaded '+file.name+'. Stereo Expander, Bass EQ, Pre-emphasis, Dual Band, Links and secondary Attack/Release are skipped. Clipper maps to output ceiling.'
       saveWorkspace()
     }catch(error){
       stage.settings=previous
@@ -3460,6 +3503,7 @@ function renderProcessing(){
       stage.presetNotice=error.message
       logError(error.message)
     }
+    picker.value=''
     if(processingStage===stage)renderProcessing()
   }
   if(stage.presetNotice){
@@ -3586,6 +3630,7 @@ function renderProcessing(){
 }
 function openProcessing(stage,name){
   processingStage=stage
+  stage.title=name
   processingBand=-1
   processingMode=stage.settings.bands[0].mode||'compressor'
   $('processing-title').textContent=name+' · AGC / 5-band'

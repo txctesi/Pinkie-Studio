@@ -403,3 +403,4 @@ main .win{padding:0!important;margin:0!important;border-radius:4px}
 .channel-strip .led-meter{grid-column:1/-1}
 .win-vol .led-meter{height:4px;margin:0}
 .win-vol.muted .led-meter i,.win-vol.muted .led-meter b{opacity:.3}
+#processing-controls .sam-preset-bar{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}

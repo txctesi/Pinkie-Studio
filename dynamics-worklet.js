@@ -6,18 +6,22 @@ class FiveBandDynamics extends AudioWorkletProcessor {
     super()
     this.filters=[new Float64Array(4),new Float64Array(4)]
     this.coefficients=crossovers.map(f=>1-Math.exp(-2*Math.PI*f/sampleRate))
-    this.envelopes=new Float64Array(15)
-    this.gains=new Float64Array(15).fill(1)
+    // Per band and stage: mean square (RMS detector), applied gain in dB, hold countdown.
+    this.power=new Float64Array(15)
+    this.gainDb=new Float64Array(15)
     this.holds=new Float64Array(15)
+    // RMS window per band: longer for low bands, so a bass wave's own ripple does not move the gain.
+    this.rmsCoefficients=[.06,.03,.015,.01,.008].map(seconds=>1-Math.exp(-1/(sampleRate*seconds)))
     this.peaks=new Float64Array(5)
     this.left=new Float64Array(5)
     this.right=new Float64Array(5)
     this.limiterGain=1
     this.agcPower=0
     this.agcDb=0
-    this.agcDetect=1-Math.exp(-1/(sampleRate*.18))
-    this.agcFast=1-Math.exp(-1/(sampleRate*.12))
-    this.agcSlow=1-Math.exp(-1/(sampleRate*.8))
+    // AGC rides the song's level, not the beat: ~1.5 s RMS, down in ~1.5 s, up in ~4 s; below the gate it holds.
+    this.agcDetect=1-Math.exp(-1/(sampleRate*1.5))
+    this.agcFast=1-Math.exp(-1/(sampleRate*1.5))
+    this.agcSlow=1-Math.exp(-1/(sampleRate*4))
     this.meterFrames=0
     this.port.onmessage=({data})=>{
       this.settings=data
@@ -26,8 +30,8 @@ class FiveBandDynamics extends AudioWorkletProcessor {
       this.drive=dbToGain(data.drive??0)
       this.bands=data.bands.map(band=>({makeup:dbToGain(band.gain),
         stages:band.stages.map(stage=>({...stage,index:['compressor','expander','limiter'].indexOf(stage.mode),
-          attack:Math.exp(-1000/(sampleRate*stage.attack)),
-          release:Math.exp(-1000/(sampleRate*stage.release)),
+          attack:Math.exp(-1000/(sampleRate*Math.max(.1,stage.attack))),
+          release:Math.exp(-1000/(sampleRate*Math.max(1,stage.release))),
           holdSamples:Math.round(sampleRate*(stage.hold??0)/1000)}))}))
 
     }
@@ -51,8 +55,10 @@ class FiveBandDynamics extends AudioWorkletProcessor {
       if(agc?.enabled){
         this.agcPower+=((l*l+r*r)*.5-this.agcPower)*this.agcDetect
         const rms=10*Math.log10(Math.max(1e-12,this.agcPower))
-        const desired=rms<agc.gate?0:Math.max(-18,Math.min(agc.boost,agc.target-rms))
-        this.agcDb+=(desired-this.agcDb)*(desired<this.agcDb?this.agcFast:this.agcSlow)
+        if(rms>=agc.gate){
+          const desired=Math.max(-18,Math.min(agc.boost,agc.target-rms))
+          this.agcDb+=(desired-this.agcDb)*(desired<this.agcDb?this.agcFast:this.agcSlow)
+        }
         const gain=dbToGain(this.agcDb)
         l*=gain;r*=gain
       }
@@ -71,25 +77,33 @@ class FiveBandDynamics extends AudioWorkletProcessor {
         const band=this.bands[b]
         const peak=Math.max(Math.abs(this.left[b]),Math.abs(this.right[b]))
         this.peaks[b]=Math.max(this.peaks[b],peak)
-        let gain=1
+        // Compressor and expander react to the band's RMS, like SAM and broadcast processors; the limiter to
+        // the peak. The gain reduction is smoothed once, in dB, with the stage's attack and release (and hold).
+        const square=(this.left[b]*this.left[b]+this.right[b]*this.right[b])*.5
+        let gainDb=0
         for(const stage of band.stages){
           const index=b*3+stage.index
-          const level=peak*gain
-          const coefficient=level>this.envelopes[index]?stage.attack:stage.release
-          this.envelopes[index]=coefficient*this.envelopes[index]+(1-coefficient)*level
-          const delta=gainToDb(this.envelopes[index])-stage.threshold
-          let reduction=0
-          if(stage.mode==='compressor')reduction=-Math.max(0,delta)*(1-1/stage.ratio)
-          if(stage.mode==='expander')reduction=Math.min(0,delta)*(stage.ratio-1)
-          if(stage.mode==='limiter')reduction=-Math.max(0,delta)
-          const target=dbToGain(Math.max(-60,reduction))
-          if(target<this.gains[index]){
+          let levelDb
+          if(stage.mode==='limiter')levelDb=gainToDb(peak)+gainDb
+          else{
+            this.power[index]+=(square-this.power[index])*this.rmsCoefficients[b]
+            levelDb=10*Math.log10(Math.max(1e-12,this.power[index]))+gainDb
+          }
+          const delta=levelDb-stage.threshold
+          let target=0
+          if(stage.mode==='compressor')target=-Math.max(0,delta)*(1-1/stage.ratio)
+          if(stage.mode==='expander')target=Math.max(-24,Math.min(0,delta)*(stage.ratio-1))
+          if(stage.mode==='limiter')target=-Math.max(0,delta)
+          target=Math.max(-60,target)
+          const current=this.gainDb[index]
+          if(target<current){
             this.holds[index]=stage.holdSamples
-            this.gains[index]=stage.attack*this.gains[index]+(1-stage.attack)*target
+            this.gainDb[index]=target+(current-target)*stage.attack
           }else if(this.holds[index]>0)this.holds[index]--
-          else this.gains[index]=stage.release*this.gains[index]+(1-stage.release)*target
-          gain*=this.gains[index]
+          else this.gainDb[index]=target+(current-target)*stage.release
+          gainDb+=this.gainDb[index]
         }
+        let gain=dbToGain(gainDb)
         gain*=band.makeup
         sumL+=this.left[b]*gain
         sumR+=this.right[b]*gain

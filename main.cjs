@@ -370,6 +370,17 @@ handle('audio-convert',async url=>{
     throw Error('FFmpeg could not decode the audio file.')
   }
 })
+// Processing presets: JSON text chosen by the window, saved where the user picks (Save as dialog).
+handle('preset-save',async(name,text)=>{
+  if(typeof text!=='string'||text.length>262144)throw Error('Invalid preset.')
+  JSON.parse(text)
+  const base=String(name||'Processing').replace(/[^\p{L}\p{N} _.-]/gu,'').trim().slice(0,80)||'Processing'
+  const result=await dialog.showSaveDialog(window,{defaultPath:base+' preset.json',filters:[{name:'Pinkie Studio processing preset',extensions:['json']}]})
+  if(result.canceled||!result.filePath)return false
+  await appendFile(result.filePath,'',{flag:'w'})
+  await appendFile(result.filePath,text)
+  return true
+})
 let recordingFile
 handle('record-start',async()=>{
   if(recordingFile)throw Error('A recording is already open.')
