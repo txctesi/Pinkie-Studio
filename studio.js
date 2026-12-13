@@ -1181,7 +1181,8 @@ bind($('clip-add'),async()=>{
   if(!file)return
   await audioGraph()
   const video=document.createElement('video')
-  video.src=file.url
+  // .mov: played directly when it is plain H.264, otherwise converted once (ProRes, HEVC, transparency kept).
+  video.src=/\.(mov|qt|m4v)$/i.test(file.path)?await api['video-prepare'](file.path):file.url
   video.loop=true
   const item=layer(file.name,video,{url:file.url,descriptor:{kind:'clip',path:file.path}})
   item.channel=await channel(file.name,audio.createMediaElementSource(video),item)
@@ -3190,7 +3191,7 @@ async function restoreLayer(item,interactive=false){
   if(kind==='clip'&&!interactive)return
   if(kind==='clip'){
     await audioGraph()
-    const mediaUrl=await api.track(path)
+    const mediaUrl=/\.(mov|qt|m4v)$/i.test(path)?await api['video-prepare'](path):await api.track(path)
     const video=document.createElement('video')
     video.src=mediaUrl
     video.loop=true
@@ -3329,6 +3330,16 @@ function drawSelection(canvas){
   const x=rect.x*canvas.width/100, y=rect.y*canvas.height/100, w=rect.w*canvas.width/100, h=rect.h*canvas.height/100
   const line=1.5/scale, size=9/scale
   context.save()
+  // Snap guides across the whole program while dragging.
+  if(drag?.item===item&&drag.guides?.length){
+    context.strokeStyle='#5ad1ff';context.lineWidth=1/scale
+    for(const guide of drag.guides){
+      context.beginPath()
+      if(guide.axis==='x'){const gx=guide.at*canvas.width/100;context.moveTo(gx,0);context.lineTo(gx,canvas.height)}
+      else{const gy=guide.at*canvas.height/100;context.moveTo(0,gy);context.lineTo(canvas.width,gy)}
+      context.stroke()
+    }
+  }
   context.strokeStyle='#f3a7c1'
   context.lineWidth=line
   context.setLineDash([6/scale,4/scale])
@@ -3364,8 +3375,31 @@ previewCanvas.ondblclick=event=>{
   const item=layerAt(x,y)
   if(item&&!item.locked){fitLayer(item);selectLayer(item);saveWorkspace()}
 }
+// Snap: within ~10 screen pixels, a source's visible edges and centre stick to the program's edges and centre
+// lines (0, 50, 100 %), while moving and resizing. Ctrl held: no snap. Guides show where it snapped.
+const SNAP_LINES=[0,50,100]
+function snapDistance(axis){return 10*100/((axis==='x'?previewCanvas.width:previewCanvas.height)*screenScale())}
+function snapValue(value,axis){
+  let best=null
+  for(const line of SNAP_LINES){const d=line-value;if(Math.abs(d)<=snapDistance(axis)&&(!best||Math.abs(d)<Math.abs(best.d)))best={d,line}}
+  return best
+}
+function snapMove(item){
+  drag.guides=[]
+  const rect=contentRect(item)
+  for(const axis of ['x','y']){
+    const start=axis==='x'?rect.x:rect.y, size=axis==='x'?rect.w:rect.h
+    let best=null
+    for(const [point] of [[start],[start+size/2],[start+size]]){
+      const hit=snapValue(point,axis)
+      if(hit&&(!best||Math.abs(hit.d)<Math.abs(best.d)))best=hit
+    }
+    if(best){item[axis]=Math.round((item[axis]+best.d)*10)/10;drag.guides.push({axis,at:best.line})}
+  }
+}
 previewCanvas.onpointermove=event=>{
-  const {x,y}=canvasPoint(event)
+  const {x:rawX,y:rawY}=canvasPoint(event)
+  let x=rawX, y=rawY
   if(!drag){
     const handle=selectedLayer?.locked?null:handleAt(selectedLayer,x,y)
     const over=layerAt(x,y)
@@ -3376,6 +3410,12 @@ previewCanvas.onpointermove=event=>{
     const {rect,handle}=drag, ratio=previewCanvas.width/previewCanvas.height
     // The fixed point: the opposite corner, or the middle of the opposite edge.
     const left=handle.includes('w'), right=handle.includes('e'), top=handle.startsWith('n'), bottom=handle.startsWith('s')
+    drag.guides=[]
+    if(!event.ctrlKey){
+      // The dragged edge snaps to the edges and centre lines.
+      if(left||right){const hit=snapValue(x,'x');if(hit){x=hit.line;drag.guides.push({axis:'x',at:hit.line})}}
+      if(top||bottom){const hit=snapValue(y,'y');if(hit){y=hit.line;drag.guides.push({axis:'y',at:hit.line})}}
+    }
     const ax=left?rect.x+rect.w:right?rect.x:rect.x+rect.w/2
     const ay=top?rect.y+rect.h:bottom?rect.y:rect.y+rect.h/2
     let w=rect.w, h=rect.h
@@ -3396,6 +3436,8 @@ previewCanvas.onpointermove=event=>{
   }
   drag.item.x=Math.round(Math.max(-100,Math.min(200,x-drag.x))*10)/10
   drag.item.y=Math.round(Math.max(-100,Math.min(200,y-drag.y))*10)/10
+  if(event.ctrlKey)drag.guides=[]
+  else snapMove(drag.item)
 }
 previewCanvas.onlostpointercapture=()=>{
   if(!drag)return

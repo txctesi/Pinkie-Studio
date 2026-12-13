@@ -4,6 +4,7 @@ const {join,basename,extname}=require('node:path')
 const {pathToFileURL}=require('node:url')
 const {randomUUID}=require('node:crypto')
 const {createStreamHub}=require('./stream-hub.cjs')
+const {prepareVideo}=require('./video-prepare.cjs')
 const {outputProfile}=require('./output-profile.cjs')
 const {execFile,spawn}=require('node:child_process')
 const {promisify}=require('node:util')
@@ -131,7 +132,7 @@ handle('game-watch',active=>games.watch(Boolean(active)))
 handle('game-list',()=>games.list())
 handle('game-source',target=>games.source(target))
 handle('file',async type=>{
-  const extensions=type==='image'?['png','jpg','jpeg','webp']:['mp3','wav','flac','ogg','m4a','mp4','webm','mkv']
+  const extensions=type==='image'?['png','jpg','jpeg','webp']:['mp3','wav','flac','ogg','m4a','mp4','webm','mkv','mov','m4v']
   const {filePaths}=await dialog.showOpenDialog(window,{properties:['openFile'],filters:[{name:'Media',extensions}]})
   return filePaths[0]?{name:basename(filePaths[0]),path:filePaths[0],url:mediaURL(filePaths[0])}:null
 })
@@ -435,6 +436,12 @@ handle('track-head',async(url,threshold)=>{
   return sound>.15&&sound<15?sound:null
 })
 handle('track',path=>mediaURL(path))
+// A video file ready for playback: .mov is checked and, when Chromium can't play it, converted once (cached).
+handle('video-prepare',async path=>{
+  if(typeof path!=='string'||!/^(?:[a-z]:[\\/]|\\\\)/i.test(path)||!existsSync(path))throw Error('This file is unavailable on this PC.')
+  const ready=await prepareVideo({ffmpeg:join(process.resourcesPath,'encoder','ffmpeg.exe'),cacheDir:join(app.getPath('userData'),'video-cache'),path,notify:message=>send('notice',message)})
+  return mediaURL(ready)
+})
 handle('overlay',async(raw,width,height)=>{
   const url=new URL(raw)
   if(!['http:','https:'].includes(url.protocol))throw Error('Overlay URLs must use HTTP or HTTPS.')

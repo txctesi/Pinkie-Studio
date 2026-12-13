@@ -4,7 +4,7 @@ const {Readable}=require('node:stream')
 const types={
   '.mp3':'audio/mpeg','.wav':'audio/wav','.flac':'audio/flac','.ogg':'audio/ogg',
   '.m4a':'audio/mp4','.aac':'audio/aac','.opus':'audio/ogg','.mp4':'video/mp4',
-  '.webm':'video/webm','.mkv':'video/x-matroska','.png':'image/png',
+  '.webm':'video/webm','.mkv':'video/x-matroska','.mov':'video/mp4','.qt':'video/mp4','.m4v':'video/mp4','.png':'image/png',
   '.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'
 }
 
