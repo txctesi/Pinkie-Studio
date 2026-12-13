@@ -650,6 +650,12 @@ function showSourceMenu(item,x,y){
     ['fit','Fit to screen','',()=>{if(!item.locked){fitLayer(item);saveWorkspace()}},item.locked],
     ['reset','Restore default','',()=>resetLayer(item),item.locked],
     ['lock',item.locked?'Unlock position':'Lock position','',()=>{item.locked=!item.locked;saveWorkspace();renderLayers()}],
+    ...(item.descriptor?.kind==='overlay'?[['fit',item.descriptor.fit===false?'Wrap around page content':'Show the whole page','',()=>{
+      // Off: the whole page (1080 × 1920) as before; on again: wraps around the content at 1:1.
+      item.descriptor.fit=item.descriptor.fit===false
+      item.crop=null;delete item.descriptor.crop;item.fitAt=0
+      saveWorkspace()
+    },item.locked]]:[]),
     ['remove','Remove','Del',()=>removeLayer(item)],
     '-',
     ['settings','Settings','Ctrl + Right-click',()=>openSourceSettings(item)]
@@ -1195,9 +1201,49 @@ api.onFrame(async({id,data})=>{
     if(!image)return
     const url=URL.createObjectURL(new Blob([new Uint8Array(data)],{type:'image/png'}))
     try{image.src=url;await image.decode()}finally{URL.revokeObjectURL(url)}
+    fitOverlay(id,image)
   }catch(error){logError(error.message)}
   finally{await api['overlay-ack'](id)}
 })
+// Web overlays wrap themselves around what the page shows: about once a second the visible (non-transparent)
+// area is found and the source is cropped to it, 4 px margin. The first time the box takes the content's own
+// size (1:1 on the program) at its current top-left corner; after that, when the content grows or shrinks,
+// the box follows so the content keeps the scale it has (the one you chose by resizing).
+const fitScratch=document.createElement('canvas')
+function contentBox(image){
+  const step=4, w=Math.ceil(image.naturalWidth/step), h=Math.ceil(image.naturalHeight/step)
+  fitScratch.width=w;fitScratch.height=h
+  const context=fitScratch.getContext('2d',{willReadFrequently:true})
+  context.clearRect(0,0,w,h)
+  context.drawImage(image,0,0,w,h)
+  const data=context.getImageData(0,0,w,h).data
+  let left=w,top=h,right=-1,bottom=-1
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(data[(y*w+x)*4+3]>8){if(x<left)left=x;if(x>right)right=x;if(y<top)top=y;if(y>bottom)bottom=y}
+  if(right<0)return null
+  const margin=4
+  const x=Math.max(0,left*step-margin), y=Math.max(0,top*step-margin)
+  return {x,y,w:Math.min(image.naturalWidth,(right+1)*step+margin)-x,h:Math.min(image.naturalHeight,(bottom+1)*step+margin)-y}
+}
+function fitOverlay(id,image){
+  for(const scene of scenes)for(const item of scene.layers){
+    if(item.overlay!==id||item.descriptor?.fit===false)continue
+    const now=performance.now()
+    if(item.fitAt&&now-item.fitAt<1000)continue
+    item.fitAt=now
+    const box=contentBox(image)
+    if(!box)continue
+    const previous=item.crop||item.descriptor.crop
+    if(previous&&previous.x===box.x&&previous.y===box.y&&previous.w===box.w&&previous.h===box.h){item.crop=box;continue}
+    const program=$('program')
+    // Scale the content has now (program pixels per page pixel); 1:1 the first time.
+    const scale=previous?(program.width*item.w/100)/previous.w:1
+    item.w=Math.max(1,Math.min(100,box.w*scale/program.width*100))
+    item.h=Math.max(1,Math.min(100,box.h*scale/program.height*100))
+    item.crop=box
+    item.descriptor.crop=box
+    saveWorkspace()
+  }
+}
 function draw(canvas,black=0){
   const context=canvas.getContext('2d',{alpha:false})
   context.fillStyle='#000'
@@ -1205,7 +1251,8 @@ function draw(canvas,black=0){
   for(const item of scenes[currentScene].layers){
     const source=item.element
     if(!source)continue
-    const sw=source.videoWidth||source.naturalWidth, sh=source.videoHeight||source.naturalHeight
+    const crop=item.crop
+    const sw=crop?crop.w:source.videoWidth||source.naturalWidth, sh=crop?crop.h:source.videoHeight||source.naturalHeight
     if(item.hidden||!sw||!sh||(source instanceof HTMLMediaElement&&source.readyState<2))continue
     const width=canvas.width*item.w/100,height=canvas.height*item.h/100
     const rotation=item.rotation||0
@@ -1217,7 +1264,8 @@ function draw(canvas,black=0){
     const picture=item.picture
     if(picture&&(picture.brightness!==100||picture.contrast!==100||picture.saturation!==100))
       context.filter='brightness('+(picture.brightness??100)+'%) contrast('+(picture.contrast??100)+'%) saturate('+(picture.saturation??100)+'%)'
-    context.drawImage(source,-sw*scale/2,-sh*scale/2,sw*scale,sh*scale)
+    if(crop)context.drawImage(source,crop.x,crop.y,crop.w,crop.h,-sw*scale/2,-sh*scale/2,sw*scale,sh*scale)
+    else context.drawImage(source,-sw*scale/2,-sh*scale/2,sw*scale,sh*scale)
     context.restore()
   }
   if(black){
@@ -3134,6 +3182,7 @@ async function restoreLayer(item,interactive=false){
   }
   if(kind==='overlay'){
     item.overlay=await api.overlay(url,1080,1920)
+    if(item.descriptor.fit!==false&&item.descriptor.crop)item.crop=item.descriptor.crop
     item.element=new Image()
     overlays.set(item.overlay,item.element)
     return
@@ -3240,8 +3289,8 @@ function selectLayer(item){
 }
 // The rectangle the source really occupies (drawn "contain" inside its box), in canvas percent.
 function contentRect(item,canvas=previewCanvas){
-  const source=item.element
-  const sw=source?.videoWidth||source?.naturalWidth, sh=source?.videoHeight||source?.naturalHeight
+  const source=item.element, crop=item.crop
+  const sw=crop?crop.w:source?.videoWidth||source?.naturalWidth, sh=crop?crop.h:source?.videoHeight||source?.naturalHeight
   if(!sw||!sh)return {x:item.x,y:item.y,w:item.w,h:item.h,aspect:item.w*canvas.width/(item.h*canvas.height)||16/9}
   const turn=(item.rotation||0)%180!==0
   const cw=turn?sh:sw, ch=turn?sw:sh
